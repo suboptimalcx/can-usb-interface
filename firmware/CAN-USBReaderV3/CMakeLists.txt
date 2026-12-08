@@ -50,6 +50,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/protocol.c
     Core/Src/ringbuf.c
     Core/Src/timebase.c
+    Core/Src/usb_in.c
     Core/Src/usb_out.c
 )
 

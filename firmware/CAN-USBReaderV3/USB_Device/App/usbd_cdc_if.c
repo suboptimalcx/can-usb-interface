@@ -22,7 +22,7 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
-
+#include "usb_in.h"
 /* USER CODE END INCLUDE */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -155,6 +155,7 @@ static int8_t CDC_Init_FS(void)
   /* Set Application Buffers */
   USBD_CDC_SetTxBuffer(&hUsbDeviceFS, UserTxBufferFS, 0);
   USBD_CDC_SetRxBuffer(&hUsbDeviceFS, UserRxBufferFS);
+  usb_in_usb_reset();
   return (USBD_OK);
   /* USER CODE END 3 */
 }
@@ -228,8 +229,8 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
     break;
 
     case CDC_SET_CONTROL_LINE_STATE:
-      /* bit 0 of wValue = DTR: a PC program (e.g. PuTTY) has opened the port.
-       * TODO (build step "DTR info line"): report it to usb_in. */
+      /* bit 0 of wValue = DTR: 1 = a PC program (e.g. PuTTY) has the port open. */
+      usb_in_set_dtr((((USBD_SetupReqTypedef *)pbuf)->wValue & 0x0001u) != 0u);
     break;
 
     case CDC_SEND_BREAK:
@@ -262,8 +263,8 @@ static int8_t CDC_Control_FS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 6 */
-  USBD_CDC_SetRxBuffer(&hUsbDeviceFS, &Buf[0]);
-  USBD_CDC_ReceivePacket(&hUsbDeviceFS);
+  /* Copy the bytes; usb_in re-arms reception only if the next packet fits. */
+  usb_in_rx(Buf, *Len);
   return (USBD_OK);
   /* USER CODE END 6 */
 }
