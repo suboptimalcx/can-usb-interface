@@ -13,6 +13,15 @@
  *   data     hex bytes, no spaces (left out for remote frames)
  *
  *   example: 12345678 1 123 - 8 DEADBEEF00112233
+ *
+ * Status line with the drop counters (totals since start, never reset):
+ *
+ *   # STAT <ch> hw_lost=<n> ring_drop=<n>\r\n
+ *
+ *   hw_lost    frames lost because the 3-frame hardware FIFO overflowed
+ *   ring_drop  frames lost because this channel's ring buffer was full
+ *
+ *   example: # STAT 1 hw_lost=0 ring_drop=12
  */
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
@@ -25,5 +34,9 @@
 /* Writes one line into buf (at least PROTOCOL_MAX_LINE bytes).
  * ch is 0-based (0 = CAN1). Returns the number of characters written. */
 uint32_t protocol_format_frame(char *buf, uint8_t ch, const frame_t *f);
+
+/* Writes one "# STAT" line into buf (at least PROTOCOL_MAX_LINE bytes).
+ * ch is 0-based (0 = CAN1). Returns the number of characters written. */
+uint32_t protocol_format_stats(char *buf, uint8_t ch, uint32_t hw_lost, uint32_t ring_drop);
 
 #endif /* PROTOCOL_H */

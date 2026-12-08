@@ -34,6 +34,31 @@ static uint32_t put_dec(char *p, uint32_t value)
     return n;
 }
 
+/* Copy a text string (without its ending '\0'). Returns chars written. */
+static uint32_t put_str(char *p, const char *s)
+{
+    uint32_t n = 0u;
+    while (s[n] != '\0') {
+        p[n] = s[n];
+        n++;
+    }
+    return n;
+}
+
+uint32_t protocol_format_stats(char *buf, uint8_t ch, uint32_t hw_lost, uint32_t ring_drop)
+{
+    char *p = buf;
+
+    p += put_str(p, "# STAT ");
+    p += put_dec(p, (uint32_t)ch + 1u);
+    p += put_str(p, " hw_lost=");
+    p += put_dec(p, hw_lost);
+    p += put_str(p, " ring_drop=");
+    p += put_dec(p, ring_drop);
+    p += put_str(p, "\r\n");
+    return (uint32_t)(p - buf);
+}
+
 uint32_t protocol_format_frame(char *buf, uint8_t ch, const frame_t *f)
 {
     char *p = buf;
