@@ -51,6 +51,7 @@ htmlcov/
 dist/
 
 PERSONALNOTES.md
+RUN.md
 CLAUDE.md
 
 Thumbs.db
