@@ -187,9 +187,3 @@ The MIT license covers my own code only. Third-party files keep their original l
 | CMSIS (`Drivers/CMSIS`) | Apache-2.0 |
 | STM32 USB Device Library (`Middlewares/ST`) | ST Ultimate Liberty license SLA0044 (see file headers) |
 | CubeMX-generated files (startup code, linker script, init code) | STMicroelectronics terms stated in each file header |
-
-## Author
-
-**Wiktor Kozłowski**<br>
-Engineering thesis, Faculty of Applied Mathematics, Silesian University of Technology, Gliwice, 2026<br>
-Supervisor: dr inż. Zdzisław Sroczyński
