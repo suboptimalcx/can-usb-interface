@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "canlink"
+version = "0.1.0"
+description = "PC driver and CLI for the multi-channel CAN/CAN FD to USB interface"
+requires-python = ">=3.10"
+dependencies = ["pyserial>=3.5"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["canlink"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
