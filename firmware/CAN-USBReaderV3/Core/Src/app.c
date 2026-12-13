@@ -5,14 +5,17 @@
  *   1) sends "# INFO" when a PC program has just opened the COM port,
  *   2) runs PC commands (one reply each), but only while out_buf surely has
  *      room for the reply - otherwise the command waits in usb_in,
- *   3) every 100 ms sends a "# STAT" line for each channel whose counters changed,
+ *   3) every 100 ms checks each channel's bus state: sends "# BUS" when it
+ *      changed, restarts a channel that went bus-off, sets the LEDs;
+ *      then sends a "# STAT" line for each channel whose counters changed,
  *   4) moves received frames into out_buf while there is room,
- *   5) hands out_buf to USB if USB is free.
+ *   5) hands out_buf to USB if USB is free, and updates the LEDs.
  */
 #include "app.h"
 #include <stdbool.h>
 #include "main.h"   /* HAL_GetTick() */
 #include "can_if.h"
+#include "led.h"
 #include "protocol.h"
 #include "timebase.h"
 #include "usb_in.h"
@@ -32,11 +35,16 @@ static uint32_t last_stats_ms;
 static uint32_t reported_hw_lost[CAN_IF_NUM_CH];  /* values in the last STAT line sent */
 static uint32_t reported_ring_drop[CAN_IF_NUM_CH];
 static uint32_t reported_tx_full[CAN_IF_NUM_CH];
+static bus_state_t reported_state[CAN_IF_NUM_CH]; /* state in the last BUS line (or baseline) */
 
 void app_init(void)
 {
     timebase_init();
     can_if_init();     /* both channels stay closed until the PC sends <ch>O */
+    led_init();
+    for (uint8_t ch = 0u; ch < CAN_IF_NUM_CH; ch++) {
+        reported_state[ch] = BUS_CLOSED;
+    }
 }
 
 /* ======================================================================= */
@@ -102,6 +110,36 @@ static bool report_stats(void)
     return true;
 }
 
+/* Bus state check for every channel (every 100 ms):
+ *  - LED: off when closed or bus-off, else on (errors are shown via "# BUS").
+ *  - Bus-off: restart the channel (at most once per check, so a broken bus
+ *    cannot cause a tight restart loop).
+ *  - "# BUS" line when the state differs from the last one reported.
+ * Returns false if a line did not fit; the whole check is repeated on the
+ * next app_poll() (restarting again is harmless). */
+static bool report_bus(void)
+{
+    for (uint8_t ch = 0u; ch < CAN_IF_NUM_CH; ch++) {
+        bus_status_t st;
+        can_if_get_bus_status(ch, &st);
+
+        led_set_mode(ch, ((st.state == BUS_CLOSED) || (st.state == BUS_OFF)) ? LED_OFF : LED_ON);
+
+        if (st.state == BUS_OFF) {
+            can_if_recover(ch);
+        }
+
+        if (st.state != reported_state[ch]) {
+            if (usb_out_free() < PROTOCOL_MAX_LINE) {
+                return false;
+            }
+            write_line(protocol_format_bus(out_line, ch, &st));
+            reported_state[ch] = st.state;
+        }
+    }
+    return true;
+}
+
 /* ======================================================================= */
 /* Commands                                                                */
 /* ======================================================================= */
@@ -135,20 +173,43 @@ static void handle_command(const char *line, uint32_t len)
     case CMD_AUTO_RETX:
         reply_result(can_if_set_auto_retx(cmd.ch, cmd.value == 1u));
         break;
-    case CMD_OPEN:
-        reply_result(can_if_open(cmd.ch));
+    case CMD_OPEN: {
+        /* Opening is not reported as a state change (the OK reply says it).
+         * Baseline = ACTIVE, so opening straight into WARNING/PASSIVE (error
+         * counters survive close/open) is still reported by report_bus(). */
+        const can_if_result_t r = can_if_open(cmd.ch);
+        if (r == CAN_IF_OK) {
+            reported_state[cmd.ch] = BUS_ACTIVE;
+            led_set_mode(cmd.ch, LED_ON);
+        }
+        reply_result(r);
         break;
-    case CMD_CLOSE:
-        reply_result(can_if_close(cmd.ch));
+    }
+    case CMD_CLOSE: {
+        const can_if_result_t r = can_if_close(cmd.ch);
+        if (r == CAN_IF_OK) {
+            reported_state[cmd.ch] = BUS_CLOSED;
+            led_set_mode(cmd.ch, LED_OFF);
+        }
+        reply_result(r);
         break;
-    case CMD_SEND:
-        reply_result(can_if_send(cmd.ch, &cmd.frame));
+    }
+    case CMD_SEND: {
+        const can_if_result_t r = can_if_send(cmd.ch, &cmd.frame);
+        if (r == CAN_IF_OK) {
+            led_activity(cmd.ch);
+        }
+        reply_result(r);
         break;
+    }
     case CMD_STATUS: {
         bus_status_t st;
         can_if_get_bus_status(cmd.ch, &st);
         write_line(protocol_format_bus(out_line, cmd.ch, &st));
         write_stats(cmd.ch);
+        if (cmd.ch < CAN_IF_NUM_CH) {
+            reported_state[cmd.ch] = st.state;   /* the PC has seen this state now */
+        }
         break;
     }
     default:
@@ -191,9 +252,9 @@ void app_poll(void)
         }
     }
 
-    /* 3) Drop counters, before frames, so a STAT line is not starved. */
+    /* 3) Bus state + drop counters, before frames, so they are not starved. */
     if ((HAL_GetTick() - last_stats_ms) >= STATS_PERIOD_MS) {
-        if (report_stats()) {
+        if (report_bus() && report_stats()) {
             last_stats_ms = HAL_GetTick();
         }
     }
@@ -205,6 +266,7 @@ void app_poll(void)
         for (uint8_t ch = 0u; ch < CAN_IF_NUM_CH; ch++) {
             if ((usb_out_free() >= PROTOCOL_MAX_LINE) && can_if_read(ch, &f)) {
                 write_line(protocol_format_frame(out_line, ch, &f));
+                led_activity(ch);
                 progress = true;
             }
         }
@@ -212,4 +274,5 @@ void app_poll(void)
 
     /* 5) Hand the text to USB if it is free. */
     usb_out_flush();
+    led_poll(HAL_GetTick());
 }

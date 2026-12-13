@@ -39,6 +39,7 @@ can_if_result_t can_if_open(uint8_t ch);
 can_if_result_t can_if_close(uint8_t ch);
 can_if_result_t can_if_send(uint8_t ch, const frame_t *f);          /* queue into the TX FIFO  */
 void            can_if_get_bus_status(uint8_t ch, bus_status_t *st);
+void            can_if_recover(uint8_t ch);                         /* restart after bus-off   */
 
 /* Receiving and counters. */
 bool     can_if_read(uint8_t ch, frame_t *out);   /* oldest received frame; false = none waiting */

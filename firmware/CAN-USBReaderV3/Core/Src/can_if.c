@@ -264,6 +264,23 @@ void can_if_get_bus_status(uint8_t ch, bus_status_t *st)
     else                           { st->state = BUS_ACTIVE;  }
 }
 
+/* Bus-off: the FDCAN has switched itself off by setting CCCR.INIT, and stays
+ * off until software clears it. After clearing, the hardware waits until the
+ * bus was quiet for 128 x 11 recessive bits (~3 ms at 500k), then rejoins as
+ * error-active with TEC = REC = 0. Frames still in the TX FIFO are sent then.
+ * The HAL has no function for this, so the bit is cleared directly.
+ * Only CCCR is checked (not PSR): reading PSR would reset the last error code. */
+void can_if_recover(uint8_t ch)
+{
+    if ((ch >= CAN_IF_NUM_CH) || !chan[ch].open) {
+        return;
+    }
+    FDCAN_GlobalTypeDef *const fd = ch_handle[ch]->Instance;
+    if ((fd->CCCR & FDCAN_CCCR_INIT) != 0u) {
+        CLEAR_BIT(fd->CCCR, FDCAN_CCCR_INIT);
+    }
+}
+
 /* ======================================================================= */
 /* Receive                                                                 */
 /* ======================================================================= */

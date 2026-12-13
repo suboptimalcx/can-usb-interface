@@ -47,6 +47,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/app.c
     Core/Src/can_if.c
+    Core/Src/led.c
     Core/Src/protocol.c
     Core/Src/ringbuf.c
     Core/Src/timebase.c
