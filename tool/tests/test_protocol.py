@@ -221,6 +221,13 @@ def test_simple_commands():
     assert cmd_info() == "I"
 
 
+def test_bitrate_tables():
+    from canlink.protocol import DATA_BITRATE_CODES, NOMINAL_BITRATE_CODES
+    assert cmd_bitrate(1, NOMINAL_BITRATE_CODES[500_000]) == "1S6"
+    assert cmd_data_bitrate(1, DATA_BITRATE_CODES[2_000_000]) == "1Y2"
+    assert cmd_data_bitrate(1, DATA_BITRATE_CODES[5_000_000]) == "1Y5"
+
+
 def test_commands_check_values():
     with pytest.raises(ValueError):
         cmd_open(0)

@@ -28,6 +28,10 @@ NOMINAL_BITRATE_CODES = {
     250_000: 5, 500_000: 6, 750_000: 7, 1_000_000: 8,
 }
 
+# FD data bit rate (bit/s) -> Y code (CANable 2.0 style: the digit is the Mbit/s).
+# The board currently supports only Y2.
+DATA_BITRATE_CODES = {2_000_000: 2, 5_000_000: 5}
+
 _HEX_CHARS = "0123456789ABCDEFabcdef"
 
 
@@ -331,7 +335,9 @@ def cmd_status(ch: int) -> str:
 
 
 def cmd_bitrate(ch: int, code: int) -> str:
-    """Nominal bit rate, S code 0..8 (see NOMINAL_BITRATE_CODES). Channel must be closed."""
+    """Nominal bit rate, S code 0..8 (see NOMINAL_BITRATE_CODES). Channel must be closed.
+    Takes the CODE because these functions build exactly what goes over USB;
+    CanDevice.set_bitrate() takes bit/s."""
     _check_ch(ch)
     if not 0 <= code <= 8:
         raise ValueError("S code must be 0..8")
@@ -339,7 +345,7 @@ def cmd_bitrate(ch: int, code: int) -> str:
 
 
 def cmd_data_bitrate(ch: int, code: int) -> str:
-    """FD data bit rate, Y code 0..9 (Y2 = 2 Mbit/s). Channel must be closed."""
+    """FD data bit rate, Y code 0..9 (see DATA_BITRATE_CODES). Channel must be closed."""
     _check_ch(ch)
     if not 0 <= code <= 9:
         raise ValueError("Y code must be 0..9")
