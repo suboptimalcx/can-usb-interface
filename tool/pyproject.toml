@@ -9,6 +9,9 @@ description = "PC driver and CLI for the multi-channel CAN/CAN FD to USB interfa
 requires-python = ">=3.10"
 dependencies = ["pyserial>=3.5"]
 
+[project.scripts]
+canlink = "canlink.cli:main"
+
 [project.optional-dependencies]
 test = ["pytest"]
 
