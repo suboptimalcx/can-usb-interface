@@ -4,6 +4,7 @@
     canlink status                       version, info, # BUS + # STAT of both channels
     canlink send 2 123#DEADBEEF          send a frame (can-utils cansend syntax)
     canlink read [-c 1,2] [--log x.csv]  print frames until Ctrl+C (like candump)
+    canlink monitor [-c 1,2]             live table, one row per ID (like cansniffer; needs rich)
 
 Run `canlink <command> -h` for the options.
 """
@@ -228,10 +229,40 @@ def cmd_read(args) -> int:
             except KeyboardInterrupt:
                 pass
             end = {ch: dev.status(ch)[1] for ch in channels}
-            _print_read_summary(r, channels, start, end, dev.events_dropped)
+            _print_summary(time.monotonic() - r.started, r.counts, channels, start, end,
+                           dev.events_dropped, r.not_shown)
     finally:
         if log_file:
             log_file.close()
+    return 0
+
+
+def cmd_monitor(args) -> int:
+    from . import monitor
+    if not monitor.rich_available():
+        print('error: canlink monitor needs the "rich" package: pip install -e "tool[monitor]" '
+              '(or: pip install rich)', file=sys.stderr)
+        return 1
+    channels = args.channels
+    with open_device(args) as dev:
+        apply_settings(dev, args, channels)
+        for ch in channels:
+            dev.set_silent(ch, args.silent)
+        start = {ch: dev.status(ch)[1] for ch in channels}       # board totals at the start
+        dev.drain()
+        for ch in channels:
+            dev.open_channel(ch)
+        table = monitor.MonitorTable(channels, start)
+        for ch in channels:
+            table.add(dev.status(ch)[0])                          # bus state after opening
+        names = ", ".join(f"CAN{ch}" for ch in channels)
+        started = time.monotonic()
+        try:
+            monitor.run(dev, table, args.time, f"canlink monitor - {names}{' (silent)' if args.silent else ''}")
+        except KeyboardInterrupt:
+            pass
+        end = {ch: dev.status(ch)[1] for ch in channels}
+        _print_summary(time.monotonic() - started, table.counts, channels, start, end, dev.events_dropped)
     return 0
 
 
@@ -297,18 +328,19 @@ class _Reader:
         return f"{elapsed:8.1f} s   " + "   ".join(parts) + f"   total {sum(self.counts.values())}"
 
 
-def _print_read_summary(r: _Reader, channels, start, end, pc_dropped) -> None:
-    seconds = time.monotonic() - r.started
+def _print_summary(seconds, counts, channels, start, end, pc_dropped, not_shown=0) -> None:
+    """End-of-run summary of read/monitor: frames per channel, losses (end - start totals)."""
+    seconds = max(seconds, 1e-9)
     out = [f"--- {seconds:.1f} s"]
     for ch in channels:
-        n = r.counts[ch]
+        n = counts[ch]
         hw = end[ch].hw_lost - start[ch].hw_lost
         ring = end[ch].ring_drop - start[ch].ring_drop
         out.append(f"CAN{ch}: {n} frames ({n / seconds:.1f}/s)   lost on the board: "
                    f"ring_drop={ring}  hw FIFO overflows={hw}")
     out.append(f"lost on the PC (queue full): {pc_dropped}")
-    if r.not_shown:
-        out.append(f"not shown on the console (too slow, but counted): {r.not_shown}")
+    if not_shown:
+        out.append(f"not shown on the console (too slow, but counted): {not_shown}")
     print("\n".join(out), file=sys.stderr)
 
 
@@ -351,6 +383,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--summary", action="store_true", help="no frame lines, one line per second instead")
     s.add_argument("-t", "--time", type=float, metavar="SECONDS", help="stop after this many seconds")
     s.set_defaults(func=cmd_read)
+
+    s = sub.add_parser("monitor", parents=[common], help="live table, one row per CAN ID (needs rich)")
+    s.add_argument("-c", "--channels", type=parse_channels, default=[1, 2], help="e.g. 1, 2 or 1,2 (default 1,2)")
+    s.add_argument("--silent", action="store_true", help="listen only (no ACK, never sends)")
+    s.add_argument("-t", "--time", type=float, metavar="SECONDS", help="stop after this many seconds")
+    s.set_defaults(func=cmd_monitor)
     return parser
 
 

@@ -6,7 +6,7 @@ Talks the text protocol in [docs/protocol.md](../docs/protocol.md). Only depende
 ## Install
 
 ```
-pip install -e tool
+pip install -e tool              # or "tool[monitor]" to also get rich for canlink monitor
 ```
 
 ## Command line
@@ -18,7 +18,10 @@ canlink send 2 123#DEADBEEF                    send a classic frame on CAN2
 canlink send 2 12345678##1AABB -n 10 -i 100    FD+BRS, extended ID, 10× every 100 ms
 canlink read                                   print frames from both channels (Ctrl+C stops)
 canlink read -c 1 --log out.csv --summary      CAN1 only, log to CSV, one line per second
+canlink monitor                                live table, one row per ID (rate, cycle time, changed bytes)
 ```
+
+Monitor keys: ↑ ↓ PgUp PgDn Home End scroll, `c` compact (one line per ID), `q` quit.
 
 Frame syntax as in `cansend`: `ID#data`, `ID##<flags><data>` = FD (flag 1 = BRS), 8-digit ID = extended, `ID#R` = remote.
 Options for every command: `--port COM5`, `-b 500k`, `-d 2M`.
@@ -41,5 +44,6 @@ with CanDevice.find() as dev:
 | `canlink/protocol.py` | text line ↔ objects (`Frame`, `BusStatus`, ...), no serial port |
 | `canlink/device.py` | `CanDevice`: finds the board, sends commands, a background thread reads frames |
 | `canlink/cli.py` | the `canlink` command |
+| `canlink/monitor.py` | `canlink monitor` (table logic + drawing with rich) |
 | `tests/` | `python -m pytest tool/tests` (no hardware needed) |
-| `benchmarks/bench_parser.py` | parser speed vs. the board's maximum |
+| `benchmarks/bench_parser.py` | PC-side processing speed vs. the board's maximum (fake port, no USB/driver time) |

@@ -1,11 +1,16 @@
-"""How fast is the PC side? Parser speed benchmark (no hardware needed).
+"""PC-side processing speed benchmark (no hardware needed).
 
 Two measurements, each for classic 8-byte and FD 64-byte frame lines:
   1. parse_line() alone: text line -> Frame object.
-  2. The whole PC path: a fake serial port hands out chunks of board output, CanDevice's
+  2. The full Python path: a fake serial port hands out chunks of board output, CanDevice's
      reader thread splits them into lines, parses, unwraps the timestamps and queues the
      frames, while the main thread takes them out of the queue (like `canlink read`).
 Results are compared with the most the board can send.
+
+Scope: only Python's own work. The fake port costs almost nothing, so the time Windows and
+the USB driver need to deliver the data is NOT included. This shows Python's processing is
+not the bottleneck; it does not prove the whole chain end to end (that needs a real
+full-load test: generator -> board -> PC, counting lost frames).
 
 Run:  python tool/benchmarks/bench_parser.py [-n LINES] [--repeat R] [--csv FILE]
 """
@@ -133,7 +138,7 @@ def main(argv=None) -> int:
         nbytes = sum(len(s) + 2 for s in lines)
         tests = [("parse_line only", lambda: bench_parse(lines, args.repeat))]
         for size in (64, 4096):
-            tests.append((f"whole path, {size} B chunks",
+            tests.append((f"Python path, {size} B chunks",
                           lambda size=size: bench_path(lines, size, args.repeat)))
         for name, run in tests:
             secs = run()
@@ -150,6 +155,7 @@ def main(argv=None) -> int:
     print("Board max = both channels at 100 % bus load (classic 500k; FD 500k/2M). "
           "USB full speed itself tops out at ~1.2 MB/s.")
     print("64 B chunks = one USB packet per read (worst case); real reads usually get more at once.")
+    print("PC-side processing only: fake serial port, so Windows/USB driver time is NOT included (not end to end).")
 
     if args.csv:
         with open(args.csv, "w", newline="") as f:
