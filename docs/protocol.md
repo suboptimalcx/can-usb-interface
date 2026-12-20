@@ -1,7 +1,8 @@
 # CAN-USB Interface – Host Protocol
 
-Text protocol between the PC and the board over the USB virtual COM port (CDC).
-Used by the reader PCB (2 channels) and later by the Nucleo generator (same syntax).
+Text protocol between the PC and the board over a (virtual) COM port.
+Used by the reader PCB and by the Nucleo traffic generator (same syntax, plus the generator
+commands of section 9).
 
 **Basis:** frame and command syntax follow **slcan (LAWICEL)** and its CAN FD extension
 from the **CANable 2.0** firmware. **Own extensions:** channel number, µs timestamps,
@@ -13,7 +14,8 @@ Origin markers used below: **[slcan]**, **[CANable 2.0]**, **[own]**.
 
 ## 1. Transport
 
-- USB CDC virtual COM port. The baud rate setting is ignored (any value works).
+- **Reader PCB:** USB CDC virtual COM port. The baud rate setting is ignored (any value works).
+- **Nucleo generator:** serial port of its ST-LINK (a real UART behind it), **115200 baud, 8N1**.
 - ASCII text, one message per line.
 - **PC → board:** a line ends with `\r` or `\n` (or `\r\n`). Empty lines are ignored.
 - **Board → PC:** every line ends with `\r\n` **[own]** (slcan uses `\r` only).
@@ -155,6 +157,7 @@ delivered on the bus. Delivery problems (e.g. no ACK) appear in `# BUS` lines.
 | `SILENT` | cannot send in silent mode (M1) |
 | `UNSUPPORTED` | valid command, but the value is not supported (e.g. `S7`) |
 | `TX_FULL` | transmit FIFO full (3 frames), frame not queued |
+| `BUSY` | a generation is running on this channel (Nucleo only, section 9) |
 | `HW_FAIL` | the FDCAN hardware refused to start/configure the channel |
 
 ---
@@ -168,7 +171,8 @@ Values contain no spaces. Parse by splitting on spaces, then `key=value`.
 ```
 # INFO name=CAN-USB-Interface fw=0.1.0 ch=2
 ```
-Sent on `I` and when a program opens the COM port (DTR goes high).
+Sent on `I` and, on the reader PCB, when a program opens the COM port (DTR goes high).
+The Nucleo's UART has no DTR signal, so it sends this line only on `I`.
 
 ### `# BUS`
 ```
@@ -212,6 +216,9 @@ Sent on `I` and when a program opens the COM port (DTR goes high).
 - Sent **at most every 100 ms, and only if a counter changed** (avoids flooding USB during
   overload). Also sent on `<ch>E`.
 
+### `# GEN`
+Nucleo generator only, see section 9.
+
 ---
 
 ## 7. Example session
@@ -241,24 +248,98 @@ PC → board            board → PC                                 meaning
 - Only `S6`/`Y2` are guaranteed at first.
 - Frames sent by the board are not reported back (no TX timestamp). The send OK reply only means "queued".
 
-## 9. Reserved / future
+## 9. Generator commands (Nucleo only) [own]
 
-- **Generator commands (Nucleo only), letter `G`:** "reserved" = `G` is not used for anything
-  else, so it stays free for the generator. Same style: `<ch>G...`, meaning e.g. "on channel 1
-  send 10 000 frames, 2 000 per second, 64 bytes, FD with BRS". Exact syntax defined when the
-  Nucleo firmware is built.
-- **Possible extension: hardware TX timestamps.** Report each frame the board sent, with the
-  exact time it went out (FDCAN TX event FIFO). Gives a complete trace including the board's own
-  frames. Not needed for the planned tests, so not implemented.
-- **Sequence number:** every generated frame carries a 32-bit counter (0, 1, 2, …) in its first
-  4 data bytes. The PC finds lost frames as gaps (e.g. 41 then 43 → 42 lost).
+The Nucleo creates test traffic by itself. The PC sends **one** command, because its serial port
+is far too slow to carry every frame. A correctly written `G` command sent to the reader PCB is
+answered with `\aUNSUPPORTED`.
+
+### Start: `<ch>G<type><id><dlc><count><rate>`
+
+Example: `1Gd123F000186A0000003E8` = on CAN1, FD without BRS, ID 123, 64 bytes, 100 000 frames,
+1000 frames per second.
+
+| Field | Size | Meaning |
+|---|---|---|
+| `type` | 1 char | `t T d D b B` as in section 3. Remote frames (`r R`) → `\aUNSUPPORTED` |
+| `id` | 3 or 8 hex | same ID for every frame, length depends on `type` (section 3) |
+| `dlc` | 1 hex | at least 4 data bytes: classic `4`–`8`, FD `4`–`F` |
+| `count` | 8 hex | number of frames, `00000000` = endless (until stopped) |
+| `rate` | 8 hex | frames per second, `00000000` = as fast as possible |
+
+- The channel must be open and in mode `M0`. Use `A1` (the default): with `A0` a failed frame is
+  not repeated, but it is still counted in `sent`.
+- Reply: OK = generation started. Errors: `SYNTAX`, `UNSUPPORTED`, `BAD_ID`, `BAD_LEN`, `CLOSED`,
+  `SILENT`, `BUSY`.
+- Each channel has its own generation, both can run at the same time.
+- **Rate:** frame number *i* is due at `t_start + i / rate`, so rounding errors do not add up. If
+  the bus cannot keep up, frames go out as fast as the bus allows; late frames are caught up, not
+  skipped.
+- While a generation runs, a single send (`<ch><frame>`) and a second start on the same channel
+  are answered with `\aBUSY`, so nothing can mix into the numbered frames.
+
+### Stop: `<ch>G`
+
+- Cancels the frames still waiting in the TX FIFO. Reply: OK, also if nothing was running.
+- `<ch>C` also stops a running generation before it closes the channel.
+
+### Frame content
+
+| Byte | Value |
+|---|---|
+| 0–3 | sequence number 0, 1, 2, …, 32-bit, most significant byte first |
+| 4 … last | the byte's own position: `04 05 06 …` (up to `3F` in a 64-byte frame) |
+
+The third frame (number 2) with 8 bytes is `00 00 00 02 04 05 06 07`. The PC finds lost frames as
+gaps in the sequence number (41, then 43 → 42 is lost) and wrong content from bytes 4 and up.
+
+### Result: `# GEN`
+```
+# GEN 1 state=DONE sent=100000 t_start=5000000 t_end=105000280
+```
+- `state`:
+  - `IDLE`: nothing generated since power-up
+  - `RUNNING`: generation in progress
+  - `DONE`: all `count` frames have left the TX FIFO, not just been queued
+  - `STOPPED`: ended early by `<ch>G` or `<ch>C`
+- `sent`: frames that really went out (cancelled frames are not counted)
+- `t_start`: time the first frame was queued. `t_end`: time the TX FIFO was empty after the last
+  frame, or the time of the stop (`0` while running). Decimal µs of the Nucleo's own clock:
+  32-bit, wraps after ~71.6 min, and **not** comparable with the reader PCB's timestamps.
+- Sent automatically when a generation ends (`DONE` or `STOPPED`; after a stop command: first the
+  OK, then this line). Also sent on `<ch>E`, after the `# BUS` and `# STAT` lines. The last result
+  is kept until the next start.
+- `hw_lost` and `ring_drop` in the Nucleo's `# STAT` line are always 0: it does not receive frames.
+
+**No ACK** (reader unplugged, closed or silent): the first frames are retried forever and the
+generation stays `RUNNING`. The PC sees `# BUS … state=PASSIVE … lec=ACK` and stops it with `<ch>G`.
+
+### Example
+```
+PC → Nucleo                 Nucleo → PC                                              meaning
+1O                          (empty)                                                  CAN1 joins the bus
+1Gt12380000000A0000000A     (empty)                                                  10 frames, 10 per second
+1Gt12380000000A0000000A     \aBUSY                                                   still running
+                            # GEN 1 state=DONE sent=10 t_start=5000000 t_end=5900230  finished
+1Gt1238000000000000000A     (empty)                                                  endless, 10 per second
+1G                          (empty)                                                  stop
+                            # GEN 1 state=STOPPED sent=42 t_start=9000000 t_end=13150000
+```
 
 ---
 
-## 10. Implementation notes (firmware)
+## 10. Possible extensions
+
+- **Hardware TX timestamps:** report each frame the board sent, with the exact time it went out
+  (FDCAN TX event FIFO). Gives a complete trace including the board's own frames. Not needed for
+  the planned tests, so not implemented.
+
+---
+
+## 11. Implementation notes (firmware)
 
 - `protocol.c` is **pure** (no HAL): `protocol_format_frame()`, `protocol_parse_line()` → `cmd_t`,
-  status-line formatters. Can be unit-tested on the PC; moves to `firmware/common/` later.
+  status-line formatters. Can be unit-tested on the PC. Shared by both boards (`firmware/common/`).
 - `usb_in.c`: collect bytes until `\r`/`\n`, hand complete lines to the main loop.
 - `app.c`: `switch` on the parsed command → calls `can_if_*`, writes the reply.
 - `can_if.c`: open/close/set speed/send/status per channel. All per-channel state is an array of 2.
