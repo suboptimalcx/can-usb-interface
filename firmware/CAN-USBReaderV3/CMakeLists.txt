@@ -48,7 +48,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/app.c
     Core/Src/can_if.c
     Core/Src/led.c
-    Core/Src/protocol.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common/protocol.c
     Core/Src/ringbuf.c
     Core/Src/timebase.c
     Core/Src/usb_in.c
@@ -58,6 +58,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
+    ${CMAKE_CURRENT_SOURCE_DIR}/../common
 )
 
 # Add project symbols (macros)
