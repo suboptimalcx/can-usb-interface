@@ -14,7 +14,8 @@
   <i>(Projekt i realizacja wielokanałowego interfejsu CAN/CAN FD – USB)</i>
 </p>
 
-<p align="center"><b>Status: work in progress.</b> The firmware is being rewritten and the PC tools are not published yet.</p>
+<p align="center"><b>Status: work in progress.</b> The PCB firmware is complete and verified on hardware.
+The PC tool, the traffic generator and the benchmarks are in progress.</p>
 
 ---
 
@@ -56,6 +57,8 @@ certified or tested to industrial or automotive standards.
 | Hardware timestamps | Each frame is timestamped by the CAN controller at its start of frame, with 1 µs resolution |
 | Driver-free USB | Enumerates as a USB CDC virtual COM port on Windows and Linux |
 | Loss accounting | Frames are never dropped silently: every loss is counted and reported |
+| Command protocol | Text protocol based on slcan (LAWICEL) with CAN FD extensions: open channels and send frames from any serial terminal or script |
+| Bus health reporting | Per channel: error state (active / warning / passive / bus-off), error counters and last error type; automatic bus-off recovery |
 
 ## Hardware
 
@@ -92,30 +95,35 @@ The timestamp accuracy was verified on the board: for a minimal classic frame th
 the start of frame and the interrupt is 103 µs, which matches the calculated frame length (~98 µs) plus
 the interrupt response time.
 
-## Output format
+## Communication protocol
 
-> The current format is temporary. It will be replaced by a documented protocol with commands
-> (`docs/protocol.md`, in progress).
+The board talks to the PC with a text protocol based on **slcan (LAWICEL)** and its CAN FD extension
+from the CANable 2.0 firmware, extended with a channel number, microsecond timestamps and status reports.
+The full specification is in [`docs/protocol.md`](docs/protocol.md).
 
-Each received frame is sent as one text line:
-
-```
-<time_us> <channel> <id> <flags> <length> <data>
-```
+Every received frame is one line: `<channel><type><id><dlc><data><timestamp>`
 
 ```
-137495775 1 000 - 0
-12345678 1 123 - 8 DEADBEEF00112233
+1t1238DEADBEEF001122330012D687
+│││  ││               └ timestamp: µs since start-up (8 hex digits, wraps after ~71 min)
+│││  │└ data bytes (hex)
+│││  └ length code (DLC, 0–F; F = 64 bytes)
+││└ identifier (3 hex digits standard, 8 extended)
+│└ type: t/T classic, r/R remote, d/D CAN FD, b/B CAN FD with bit-rate switch (uppercase = extended ID)
+└ channel: 1 or 2
 ```
 
-| Field | Description |
-|---|---|
-| `time_us` | Time since start-up in microseconds (32-bit, wraps after ~71 minutes) |
-| `channel` | `1` = CAN1, `2` = CAN2 |
-| `id` | Identifier in hexadecimal: 3 digits (11-bit) or 8 digits (29-bit) |
-| `flags` | `X` extended ID, `R` remote frame, `F` CAN FD, `B` bit-rate switch, `E` error-passive sender, `-` none |
-| `length` | Number of data bytes (0–64) |
-| `data` | Data bytes in hexadecimal |
+Example session (`→` = sent by the PC):
+
+```
+→ 1O                                  open CAN1 (500 kbit/s, 2 Mbit/s data phase)
+                                      (empty line = OK)
+1t1238DEADBEEF001122330012D687        a received frame
+→ 1t1238DEADBEEF00112233              send a frame on CAN1
+                                      OK (queued)
+# BUS 1 state=PASSIVE tec=128 rec=0 lec=ACK     status change: nobody acknowledged the frame
+# STAT 1 hw_lost=0 ring_drop=0 tx_full=0        loss counters
+```
 
 ## Repository structure
 
@@ -151,7 +159,9 @@ STM32_Programmer_CLI -c port=SWD mode=UR -w build/Debug/CAN-USBreaderV3.elf -v -
 > STM32_Programmer_CLI -c port=SWD -ob nSWBOOT0=0 nBOOT0=1
 > ```
 
-After flashing, open the board's virtual COM port in any serial terminal. The baud-rate setting is ignored over USB.
+After flashing, open the board's virtual COM port in any serial terminal (e.g. PuTTY with local echo on).
+The baud-rate setting is ignored over USB. The board answers with a `# INFO` line. Type `1O` (Enter) to open CAN1;
+received frames then appear as text lines. Channels start closed, so the board does not join a bus until asked.
 
 ## Project status
 
@@ -161,10 +171,10 @@ After flashing, open the board's virtual COM port in any serial terminal. The ba
 - [x] Interoperability with a commercial adapter (CANable 2.0 with Cangaroo)
 - [x] Hardware start-of-frame timestamps with 1 µs resolution
 - [x] Per-channel ring buffers with drop counting
+- [x] Communication protocol with commands: channel configuration, frame transmission ([`docs/protocol.md`](docs/protocol.md))
+- [x] Bus error reporting and automatic bus-off recovery (tested with a forced bus fault)
 
 **In progress / planned**
-- [ ] Communication protocol with commands (frame transmission, configuration)
-- [ ] Bus error reporting and bus-off recovery
 - [ ] Python tool: receive, send, automatic device detection
 - [ ] Traffic generator firmware for NUCLEO-G491RE
 - [ ] Benchmarks: maximum loss-free frame rate, two channels under load, latency, overflow behaviour
