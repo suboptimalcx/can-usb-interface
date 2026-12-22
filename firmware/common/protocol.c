@@ -117,10 +117,11 @@ uint32_t protocol_format_error(char *buf, proto_err_t err)
         [PERR_UNSUPPORTED] = "UNSUPPORTED",
         [PERR_TX_FULL]     = "TX_FULL",
         [PERR_HW_FAIL]     = "HW_FAIL",
+        [PERR_BUSY]        = "BUSY",
     };
     char *p = buf;
     *p++ = '\a';
-    p += put_str(p, ((uint32_t)err <= (uint32_t)PERR_HW_FAIL) ? reason[err] : "UNKNOWN");
+    p += put_str(p, ((uint32_t)err <= (uint32_t)PERR_BUSY) ? reason[err] : "UNKNOWN");
     p += put_str(p, "\r\n");
     return (uint32_t)(p - buf);
 }
@@ -187,6 +188,28 @@ uint32_t protocol_format_stats(char *buf, uint8_t ch, uint32_t hw_lost, uint32_t
     p += put_dec(p, ring_drop);
     p += put_str(p, " tx_full=");
     p += put_dec(p, tx_full);
+    p += put_str(p, "\r\n");
+    return (uint32_t)(p - buf);
+}
+
+/* # GEN 1 state=DONE sent=100000 t_start=5000000 t_end=105000280 */
+uint32_t protocol_format_gen(char *buf, uint8_t ch, const gen_status_t *st)
+{
+    static const char *const state_txt[] = {
+        [GEN_IDLE] = "IDLE", [GEN_RUNNING] = "RUNNING", [GEN_DONE] = "DONE",
+        [GEN_STOPPED] = "STOPPED",
+    };
+    char *p = buf;
+    p += put_str(p, "# GEN ");
+    p += put_dec(p, (uint32_t)ch + 1u);
+    p += put_str(p, " state=");
+    p += put_str(p, ((uint32_t)st->state <= (uint32_t)GEN_STOPPED) ? state_txt[st->state] : "IDLE");
+    p += put_str(p, " sent=");
+    p += put_dec(p, st->sent);
+    p += put_str(p, " t_start=");
+    p += put_dec(p, st->t_start);
+    p += put_str(p, " t_end=");
+    p += put_dec(p, st->t_end);
     p += put_str(p, "\r\n");
     return (uint32_t)(p - buf);
 }
@@ -283,12 +306,71 @@ static void parse_frame(char type, const char *s, uint32_t n, cmd_t *out)
     out->type = CMD_SEND;
 }
 
+/* Generator command, the part after <ch>G (section 9):
+ *   (nothing)                          stop
+ *   <type><id><dlc><count><rate>       start, count and rate 8 hex each
+ * Checks, in this order: syntax -> remote -> ID range -> length. */
+static void parse_gen(const char *s, uint32_t n, cmd_t *out)
+{
+    if (n == 0u) {
+        out->type = CMD_GEN_STOP;
+        return;
+    }
+
+    const char type = s[0];
+    const bool ext = (type == 'T') || (type == 'R') || (type == 'D') || (type == 'B');
+    const bool std = (type == 't') || (type == 'r') || (type == 'd') || (type == 'b');
+    const bool rtr = (type == 'r') || (type == 'R');
+    const bool fd  = (type == 'd') || (type == 'D') || (type == 'b') || (type == 'B');
+    const bool brs = (type == 'b') || (type == 'B');
+    const uint32_t id_len = ext ? 8u : 3u;
+    uint32_t id;
+    uint32_t dlc;
+    uint32_t count;
+    uint32_t rate;
+
+    /* Fixed length: type + id + dlc + 8 + 8, every field must be hex. */
+    if ((!ext && !std) || (n != (1u + id_len + 1u + 16u)) ||
+        !parse_hex(&s[1], id_len, &id) || !parse_hex(&s[1u + id_len], 1u, &dlc) ||
+        !parse_hex(&s[2u + id_len], 8u, &count) || !parse_hex(&s[10u + id_len], 8u, &rate)) {
+        set_error(out, PERR_SYNTAX);
+        return;
+    }
+    if (rtr) {
+        set_error(out, PERR_UNSUPPORTED);       /* remote frames carry no sequence number */
+        return;
+    }
+    if (id > (ext ? FRAME_EXT_ID_MAX : FRAME_STD_ID_MAX)) {
+        set_error(out, PERR_BAD_ID);
+        return;
+    }
+    const uint8_t len = frame_dlc_to_len((uint8_t)dlc);
+    if ((!fd && (dlc > 8u)) || (len < 4u)) {   /* classic DLC 0..8; room for the 4-byte counter */
+        set_error(out, PERR_BAD_LEN);
+        return;
+    }
+
+    frame_t *f = &out->frame;                   /* header only, gen.c fills the data */
+    f->time_us = 0u;
+    f->id      = id;
+    f->len     = len;
+    f->flags   = 0u;
+    if (ext) { f->flags |= FRAME_FLAG_EXT; }
+    if (fd)  { f->flags |= FRAME_FLAG_FD;  }
+    if (brs) { f->flags |= FRAME_FLAG_BRS; }
+    out->count = count;
+    out->rate  = rate;
+    out->type  = CMD_GEN;
+}
+
 void protocol_parse_line(const char *s, uint32_t len, cmd_t *out)
 {
     out->type  = CMD_ERROR;
     out->err   = PERR_NONE;
     out->ch    = 0u;
     out->value = 0u;
+    out->count = 0u;
+    out->rate  = 0u;
 
     if (len == 0u) {
         out->type = CMD_NONE;                   /* empty lines are ignored */
@@ -355,6 +437,10 @@ void protocol_parse_line(const char *s, uint32_t len, cmd_t *out)
     case 't': case 'T': case 'r': case 'R':
     case 'd': case 'D': case 'b': case 'B':
         parse_frame(cmd, arg, argn, out);
+        return;
+
+    case 'G':                                  /* generator (Nucleo only) */
+        parse_gen(arg, argn, out);
         return;
 
     default:

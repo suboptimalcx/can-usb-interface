@@ -212,6 +212,10 @@ static void handle_command(const char *line, uint32_t len)
         }
         break;
     }
+    case CMD_GEN:
+    case CMD_GEN_STOP:
+        reply_error(PERR_UNSUPPORTED);            /* generator commands: Nucleo only */
+        break;
     default:
         reply_error(PERR_UNKNOWN);
         break;
