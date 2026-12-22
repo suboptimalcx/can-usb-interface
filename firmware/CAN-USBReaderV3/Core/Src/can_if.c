@@ -328,7 +328,9 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         f.id      = hdr.Identifier;
         f.flags   = 0u;
         if (hdr.IdType == FDCAN_EXTENDED_ID)              { f.flags |= FRAME_FLAG_EXT; }
-        if (hdr.RxFrameType == FDCAN_REMOTE_FRAME)        { f.flags |= FRAME_FLAG_RTR; }
+        /* CAN FD has no remote frames: there this bit is only a copy of a reserved bit. */
+        if ((hdr.RxFrameType == FDCAN_REMOTE_FRAME) &&
+            (hdr.FDFormat == FDCAN_CLASSIC_CAN))          { f.flags |= FRAME_FLAG_RTR; }
         if (hdr.FDFormat == FDCAN_FD_CAN)                 { f.flags |= FRAME_FLAG_FD;  }
         if (hdr.BitRateSwitch == FDCAN_BRS_ON)            { f.flags |= FRAME_FLAG_BRS; }
         if (hdr.ErrorStateIndicator == FDCAN_ESI_PASSIVE) { f.flags |= FRAME_FLAG_ESI; }
