@@ -1,18 +1,21 @@
 /**
  * app.c - main-loop jobs of the traffic generator.
  *
- * app_poll() never waits. Each pass it:
- *   1) runs PC commands (one reply each), but only while out_buf surely has
+ * app_poll() never waits (only stopping a generation may take ~10 ms). Each pass it:
+ *   1) lets the generator queue the frames that are due, and sends a "# GEN"
+ *      line for each generation that has ended,
+ *   2) runs PC commands (one reply each), but only while out_buf surely has
  *      room for the reply - otherwise the command waits in uart_io,
- *   2) every 100 ms checks each channel's bus state: sends "# BUS" when it
+ *   3) every 100 ms checks each channel's bus state: sends "# BUS" when it
  *      changed, restarts a channel that went bus-off; then sends a "# STAT"
  *      line for each channel whose counter changed,
- *   3) hands out_buf to the UART if it is free.
+ *   4) hands out_buf to the UART if it is free.
  */
 #include "app.h"
 #include <stdbool.h>
-#include "main.h"   /* HAL_GetTick() */
+#include "main.h"   /* HAL_GetTick(), LD2 pin */
 #include "can_tx.h"
+#include "gen.h"
 #include "protocol.h"
 #include "uart_io.h"
 
@@ -20,18 +23,20 @@
 #define BOARD_NAME      "CAN-Generator"
 #define CHECK_PERIOD_MS 100u
 
-/* A command's reply is at most two lines (<ch>E: "# BUS" + "# STAT"). */
-#define REPLY_RESERVE   (2u * PROTOCOL_MAX_LINE)
+/* A command's reply is at most three lines (<ch>E: "# BUS" + "# STAT" + "# GEN"). */
+#define REPLY_RESERVE   (3u * PROTOCOL_MAX_LINE)
 
 static char        out_line[PROTOCOL_MAX_LINE];      /* one line being formatted      */
 static char        in_line[PROTOCOL_MAX_IN_LINE];    /* one PC line being received    */
 static uint32_t    last_check_ms;
 static uint32_t    reported_tx_full[CAN_TX_NUM_CH];  /* value in the last STAT line   */
 static bus_state_t reported_state[CAN_TX_NUM_CH];    /* state the PC last heard about */
+static bool        gen_unreported[CAN_TX_NUM_CH];    /* started, end not reported yet */
 
 void app_init(void)
 {
     can_tx_init();     /* both channels stay closed until the PC sends <ch>O */
+    gen_init();
     for (uint8_t ch = 0u; ch < CAN_TX_NUM_CH; ch++) {
         reported_state[ch] = BUS_CLOSED;
     }
@@ -72,6 +77,23 @@ static void write_stats(uint8_t ch)
 {
     reported_tx_full[ch] = can_tx_full_count(ch);
     write_line(protocol_format_stats(out_line, ch, 0u, 0u, reported_tx_full[ch]));
+}
+
+static void write_gen(uint8_t ch)
+{
+    gen_status_t st;
+    gen_get_status(ch, &st);
+    write_line(protocol_format_gen(out_line, ch, &st));
+}
+
+/* If this channel's generation has ended, tell the PC once. Without room for
+ * the line, it is tried again on the next app_poll(). */
+static void report_gen_end(uint8_t ch)
+{
+    if (gen_unreported[ch] && !gen_is_running(ch) && (uart_io_free() >= PROTOCOL_MAX_LINE)) {
+        write_gen(ch);
+        gen_unreported[ch] = false;
+    }
 }
 
 /* The 100 ms check. Returns false if a line did not fit: then the whole check
@@ -147,27 +169,50 @@ static void handle_command(const char *line, uint32_t len)
         break;
     }
     case CMD_CLOSE: {
+        if (gen_is_running(cmd.ch)) {
+            gen_stop(cmd.ch);
+        }
         const can_tx_result_t r = can_tx_close(cmd.ch);
         if (r == CAN_TX_OK) {
             reported_state[cmd.ch] = BUS_CLOSED;
         }
         reply_result(r);
+        report_gen_end(cmd.ch);
         break;
     }
     case CMD_SEND:
-        reply_result(can_tx_send(cmd.ch, &cmd.frame));
+        if (gen_is_running(cmd.ch)) {
+            reply_error(PERR_BUSY);               /* would mix into the numbered frames */
+        } else {
+            reply_result(can_tx_send(cmd.ch, &cmd.frame));
+        }
         break;
     case CMD_STATUS: {
         bus_status_t st;
         can_tx_get_bus_status(cmd.ch, &st);
         write_line(protocol_format_bus(out_line, cmd.ch, &st));
         write_stats(cmd.ch);
+        write_gen(cmd.ch);
         reported_state[cmd.ch] = st.state;        /* the PC has seen this state now */
         break;
     }
-    case CMD_GEN:
+    case CMD_GEN: {
+        /* An old single frame still waiting (no ACK) also counts as busy. */
+        if (gen_is_running(cmd.ch) || (can_tx_pending(cmd.ch) != 0u)) {
+            reply_error(PERR_BUSY);
+            break;
+        }
+        const can_tx_result_t r = gen_start(cmd.ch, &cmd.frame, cmd.count, cmd.rate);
+        if (r == CAN_TX_OK) {
+            gen_unreported[cmd.ch] = true;
+        }
+        reply_result(r);
+        break;
+    }
     case CMD_GEN_STOP:
-        reply_error(PERR_UNSUPPORTED);            /* the generator itself comes in step 5 */
+        gen_stop(cmd.ch);
+        reply_result(CAN_TX_OK);                  /* also OK if nothing was running */
+        report_gen_end(cmd.ch);
         break;
     default:
         reply_error(PERR_UNKNOWN);
@@ -181,7 +226,16 @@ static void handle_command(const char *line, uint32_t len)
 
 void app_poll(void)
 {
-    /* 1) Commands: only take one when its reply surely fits. */
+    /* 1) Generator. LD2 is on while a generation runs. */
+    gen_poll();
+    bool running = false;
+    for (uint8_t ch = 0u; ch < CAN_TX_NUM_CH; ch++) {
+        report_gen_end(ch);
+        running = running || gen_is_running(ch);
+    }
+    HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, running ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    /* 2) Commands: only take one when its reply surely fits. */
     while (uart_io_free() >= REPLY_RESERVE) {
         uint32_t len = 0u;
         const uart_io_result_t r = uart_io_getline(in_line, sizeof(in_line), &len);
@@ -195,13 +249,13 @@ void app_poll(void)
         }
     }
 
-    /* 2) Bus state + counter. */
+    /* 3) Bus state + counter. */
     if ((HAL_GetTick() - last_check_ms) >= CHECK_PERIOD_MS) {
         if (check_channels()) {
             last_check_ms = HAL_GetTick();
         }
     }
 
-    /* 3) Hand the text to the UART if it is free. */
+    /* 4) Hand the text to the UART if it is free. */
     uart_io_flush();
 }

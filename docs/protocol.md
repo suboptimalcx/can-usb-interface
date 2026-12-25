@@ -157,7 +157,7 @@ delivered on the bus. Delivery problems (e.g. no ACK) appear in `# BUS` lines.
 | `SILENT` | cannot send in silent mode (M1) |
 | `UNSUPPORTED` | valid command, but the value is not supported (e.g. `S7`) |
 | `TX_FULL` | transmit FIFO full (3 frames), frame not queued |
-| `BUSY` | a generation is running on this channel (Nucleo only, section 9) |
+| `BUSY` | a generation is running on this channel, or an old frame blocks its start (Nucleo only, section 9) |
 | `HW_FAIL` | the FDCAN hardware refused to start/configure the channel |
 
 ---
@@ -277,10 +277,15 @@ Example: `1Gd123F000186A0000003E8` = on CAN1, FD without BRS, ID 123, 64 bytes, 
   skipped.
 - While a generation runs, a single send (`<ch><frame>`) and a second start on the same channel
   are answered with `\aBUSY`, so nothing can mix into the numbered frames.
+- A start is also answered with `\aBUSY` while an earlier single frame still waits in the TX FIFO
+  (nobody sent an ACK). `<ch>G` removes it.
 
 ### Stop: `<ch>G`
 
-- Cancels the frames still waiting in the TX FIFO. Reply: OK, also if nothing was running.
+- No new frames are queued. The frames already in the TX FIFO (at most 3) are still sent. If they
+  cannot be sent within ~10 ms (no ACK), they are dropped: the channel restarts for a moment, its
+  settings stay the same.
+- Reply: OK, also if nothing was running.
 - `<ch>C` also stops a running generation before it closes the channel.
 
 ### Frame content
@@ -302,7 +307,7 @@ gaps in the sequence number (41, then 43 → 42 is lost) and wrong content from 
   - `RUNNING`: generation in progress
   - `DONE`: all `count` frames have left the TX FIFO, not just been queued
   - `STOPPED`: ended early by `<ch>G` or `<ch>C`
-- `sent`: frames that really went out (cancelled frames are not counted)
+- `sent`: frames that really went out (dropped frames are not counted)
 - `t_start`: time the first frame was queued. `t_end`: time the TX FIFO was empty after the last
   frame, or the time of the stop (`0` while running). Decimal µs of the Nucleo's own clock:
   32-bit, wraps after ~71.6 min, and **not** comparable with the reader PCB's timestamps.

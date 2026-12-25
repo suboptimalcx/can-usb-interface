@@ -173,11 +173,18 @@ can_tx_result_t can_tx_close(uint8_t ch)
 /* Send                                                                    */
 /* ======================================================================= */
 
-can_tx_result_t can_tx_send(uint8_t ch, const frame_t *f)
+can_tx_result_t can_tx_check_ready(uint8_t ch)
 {
     if (ch >= CAN_TX_NUM_CH) { return CAN_TX_ERR_BAD_CH; }
     if (!chan[ch].open)      { return CAN_TX_ERR_CLOSED; }
     if (chan[ch].silent)     { return CAN_TX_ERR_SILENT; }
+    return CAN_TX_OK;
+}
+
+can_tx_result_t can_tx_send(uint8_t ch, const frame_t *f)
+{
+    const can_tx_result_t r = can_tx_check_ready(ch);
+    if (r != CAN_TX_OK) { return r; }
 
     FDCAN_HandleTypeDef *const h = ch_handle[ch];
     if (HAL_FDCAN_GetTxFifoFreeLevel(h) == 0u) {
@@ -205,6 +212,55 @@ can_tx_result_t can_tx_send(uint8_t ch, const frame_t *f)
 uint32_t can_tx_full_count(uint8_t ch)
 {
     return (ch < CAN_TX_NUM_CH) ? chan[ch].tx_full : 0u;
+}
+
+/* ======================================================================= */
+/* TX FIFO level (for the generator)                                       */
+/* ======================================================================= */
+
+uint32_t can_tx_free(uint8_t ch)
+{
+    if ((ch >= CAN_TX_NUM_CH) || !chan[ch].open) {
+        return 0u;
+    }
+    return HAL_FDCAN_GetTxFifoFreeLevel(ch_handle[ch]);
+}
+
+/* Each TX buffer has one bit: first in TXBAR (send request just written), then
+ * in TXBRP (request pending) until the frame was sent. TXBAR is read first, so
+ * a request that moves from one to the other in between is not missed. */
+uint32_t can_tx_pending(uint8_t ch)
+{
+    if ((ch >= CAN_TX_NUM_CH) || !chan[ch].open) {
+        return 0u;
+    }
+    const FDCAN_GlobalTypeDef *const fd = ch_handle[ch]->Instance;
+    const uint32_t requested = fd->TXBAR;
+    const uint32_t waiting   = fd->TXBRP;
+    return (uint32_t)__builtin_popcount((requested | waiting) & FDCAN_TXBRP_TRP);
+}
+
+/* Empties the TX FIFO by restarting the channel. The FDCAN can also cancel
+ * single frames, but this is not intended for FIFO mode. Setting INIT takes the
+ * channel off the bus, so the number read after it is final. The error counters
+ * are kept. If the restart fails, the channel is closed afterwards. */
+uint32_t can_tx_drop_pending(uint8_t ch)
+{
+    if ((ch >= CAN_TX_NUM_CH) || !chan[ch].open) {
+        return 0u;
+    }
+    FDCAN_HandleTypeDef *const h     = ch_handle[ch];
+    const uint32_t             start = HAL_GetTick();
+
+    SET_BIT(h->Instance->CCCR, FDCAN_CCCR_INIT);
+    while (((h->Instance->CCCR & FDCAN_CCCR_INIT) == 0u) && ((HAL_GetTick() - start) <= 2u)) {
+    }
+    const uint32_t dropped = can_tx_pending(ch);
+
+    if ((HAL_FDCAN_Stop(h) != HAL_OK) || !channel_start(ch)) {
+        chan[ch].open = false;
+    }
+    return dropped;
 }
 
 /* ======================================================================= */

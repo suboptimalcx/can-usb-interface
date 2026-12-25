@@ -46,4 +46,10 @@ void            can_tx_get_bus_status(uint8_t ch, bus_status_t *st);
 void            can_tx_recover(uint8_t ch);                         /* restart after bus-off     */
 uint32_t        can_tx_full_count(uint8_t ch);                      /* sends rejected: FIFO full */
 
+/* For the generator (gen.c). */
+can_tx_result_t can_tx_check_ready(uint8_t ch);    /* OK, or why this channel cannot send          */
+uint32_t        can_tx_free(uint8_t ch);           /* free TX FIFO slots, 0..3                     */
+uint32_t        can_tx_pending(uint8_t ch);        /* frames queued but not sent yet, 0..3         */
+uint32_t        can_tx_drop_pending(uint8_t ch);   /* throw them away; returns how many were lost  */
+
 #endif /* CAN_TX_H */
