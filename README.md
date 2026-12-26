@@ -14,94 +14,68 @@
   <i>(Projekt i realizacja wielokanałowego interfejsu CAN/CAN FD – USB)</i>
 </p>
 
-<p align="center"><b>Status: work in progress.</b> The PCB firmware is complete and verified on hardware.
-The PC tool, the traffic generator and the benchmarks are in progress.</p>
-
 ---
 
-## About the project
+## Overview
 
-The Controller Area Network (CAN) is the standard communication bus in vehicles and industrial machines.
-To observe or test a CAN network from a PC, an interface is needed that receives every frame on the bus
-and forwards it to the computer.
+This interface connects two independent CAN / CAN FD buses to a PC over USB. It receives every frame,
+adds a hardware timestamp and forwards it as a line of text. It can also send frames.
 
-This repository contains the complete design of such an interface, which I developed as my engineering thesis:
+The repository contains all the software of the system:
 
-- a **custom printed circuit board** based on the STM32G491 microcontroller with two CAN FD transceivers,
-- **firmware** that receives frames on two independent buses and forwards them to a PC over USB,
-- a **PC tool** in Python for reading, sending and testing frames *(in progress)*,
-- a **traffic generator** on a NUCLEO-G491RE board and a set of **benchmarks** *(planned)*.
+| Part | Location | Function |
+|---|---|---|
+| Interface firmware | `firmware/CAN-USBReaderV3` | Runs on the custom PCB: CAN ↔ USB |
+| PC tool `canlink` | `tool` | Python library and command line: read, send, log, live monitor |
+| Traffic generator | `firmware/generator-nucleo` | Runs on a NUCLEO-G491RE: sends numbered frames to test the interface |
+| Protocol | `docs/protocol.md` | Text protocol used by both boards and the PC tool |
+| Hardware tests | `tests` | Automated tests with both boards *(in progress)* |
 
-### About this board
+The PCB design files (Altium Designer) are kept in a separate repository.
 
-This is my **first hardware project and my first PCB design**. I'm a computer science student, not an
-electronics engineer, so the board was a learning project, starting with no prior experience in circuit
-design. The design decisions, the problems I ran into and how I solved them are described in the thesis.
+## Features
 
-Please treat the hardware as an **amateur design**: it works reliably on the bench, but it has not been
-certified or tested to industrial or automotive standards.
-
-**Known limitations**
-- **No isolation moat:** the CAN side is not separated from the USB side, so the PC's ground is
-  connected to the CAN bus ground. Commercial adapters often isolate the two.
-- **Spacious layout:** the board is larger than it needs to be. I chose generous spacing over a compact
-  layout to lower the risk of mistakes that would require a second, costly manufacturing run.
-
-## Key features
-
-| Feature | Description |
-|---|---|
-| Two independent channels | Two separate CAN buses handled at the same time |
-| CAN FD with bit-rate switching | 500 kbit/s arbitration phase, 2 Mbit/s data phase, up to 64 data bytes |
-| Classic CAN | Classic CAN 2.0A/B and CAN FD frames can share the same bus |
-| Hardware timestamps | Each frame is timestamped by the CAN controller at its start of frame, with 1 µs resolution |
-| Driver-free USB | Enumerates as a USB CDC virtual COM port on Windows and Linux |
-| Loss accounting | Frames are never dropped silently: every loss is counted and reported |
-| Command protocol | Text protocol based on slcan (LAWICEL) with CAN FD extensions: open channels and send frames from any serial terminal or script |
-| Bus health reporting | Per channel: error state (active / warning / passive / bus-off), error counters and last error type; automatic bus-off recovery |
+- **Two channels** working at the same time, each with its own settings
+- **Classic CAN and CAN FD:** 500 kbit/s, with an optional 2 Mbit/s data phase (BRS), up to 64 data bytes
+- **Hardware timestamps** taken at the start of each frame, 1 µs resolution
+- **Loss reporting:** lost frames are detected and reported, never dropped silently
+- **Bus diagnostics:** error state, error counters, last error type, automatic bus-off recovery
+- **No driver needed:** appears as a virtual COM port and works with any serial terminal
 
 ## Hardware
 
 | Component | Selection |
 |---|---|
-| Microcontroller | STM32G491CET6: Arm Cortex-M4, 160 MHz, two FDCAN controllers, native USB |
-| CAN transceivers | 2× Texas Instruments TCAN3414 (CAN FD, rated up to 5 Mbit/s) |
-| USB | USB-C, Full Speed (12 Mbit/s), bus-powered |
-| Clocking | 12 MHz crystal → PLL: 160 MHz system clock, 80 MHz CAN kernel clock. USB from the internal 48 MHz oscillator, trimmed by the Clock Recovery System using USB start-of-frame packets |
-| Other | Activity LED per channel, SWD debug connector |
-| Design / manufacturing | Altium Designer; manufactured and assembled by JLCPCB |
+| Microcontroller | STM32G491CET6: Arm Cortex-M4 at 160 MHz, two FDCAN controllers, native USB |
+| CAN transceivers | 2× TI TCAN3414 (CAN FD, up to 5 Mbit/s), 120 Ω termination on board |
+| USB | USB-C connector, Full Speed (12 Mbit/s), bus-powered |
+| Other | One LED per channel, SWD debug connector |
 
-## Firmware architecture
+**Limitations**
+- The CAN side is not isolated: the PC and the CAN bus share the same ground.
+- The termination is always on and cannot be switched off.
+- This is my first PCB design. It works reliably on the bench, but it is not certified to industrial or
+  automotive standards.
 
-The firmware is bare-metal C (no RTOS), based on the STM32 HAL. All clock, pin and CAN bit-timing settings
-live in the STM32CubeMX project file (`.ioc`).
+## How it works
 
 ```
  CAN bus ─► FDCAN controller ─► RX interrupt ─► ring buffer ─► main loop ─► USB CDC ─► PC
-            (SOF timestamp,     (empties the    (one per       (formats frames,
-             3-frame RX FIFO)    hardware FIFO)  channel)       sends in batches)
+            (timestamp,                         (128 frames    (frame → text,
+             3-frame FIFO)                       per channel)   sent in batches)
 ```
 
-1. **Reception:** the FDCAN controller stores each frame in a 3-element hardware FIFO, together with a
-   16-bit timestamp captured at the start of frame from timer TIM3.
-2. **Interrupt:** the receive interrupt empties the hardware FIFO into a per-channel ring buffer and converts
-   the 16-bit hardware timestamp into a 32-bit microsecond time base (TIM2).
-3. **Main loop:** frames are formatted as text lines and collected in an output buffer. Whenever the USB
-   endpoint is free, the buffer is handed over to the USB stack (double buffering).
-4. **Back-pressure:** if the PC reads too slowly, frames wait in the ring buffers. A frame is dropped only
-   when its ring buffer is full, and every drop is counted.
+1. The FDCAN controller receives a frame and stores its timestamp.
+2. An interrupt moves the frame from the small hardware FIFO into the ring buffer of its channel.
+3. The main loop converts frames to text and sends them over USB in batches.
+4. If the PC reads too slowly, frames wait in the ring buffer. When it is full, new frames are dropped and counted.
 
-The timestamp accuracy was verified on the board: for a minimal classic frame the measured delay between
-the start of frame and the interrupt is 103 µs, which matches the calculated frame length (~98 µs) plus
-the interrupt response time.
+The firmware is written in C on top of the STM32 HAL, without an operating system.
 
-## Communication protocol
+## Protocol
 
-The board talks to the PC with a text protocol based on **slcan (LAWICEL)** and its CAN FD extension
-from the CANable 2.0 firmware, extended with a channel number, microsecond timestamps and status reports.
-The full specification is in [`docs/protocol.md`](docs/protocol.md).
-
-Every received frame is one line: `<channel><type><id><dlc><data><timestamp>`
+The text protocol is based on **slcan (LAWICEL)** and the CAN FD extension of the CANable 2.0 firmware. It adds
+channel numbers, timestamps and status reports. Every received frame is one line:
 
 ```
 1t1238DEADBEEF001122330012D687
@@ -113,43 +87,20 @@ Every received frame is one line: `<channel><type><id><dlc><data><timestamp>`
 └ channel: 1 or 2
 ```
 
-Example session (`→` = sent by the PC):
+Full specification: [`docs/protocol.md`](docs/protocol.md)
 
-```
-→ 1O                                  open CAN1 (500 kbit/s, 2 Mbit/s data phase)
-                                      (empty line = OK)
-1t1238DEADBEEF001122330012D687        a received frame
-→ 1t1238DEADBEEF00112233              send a frame on CAN1
-                                      OK (queued)
-# BUS 1 state=PASSIVE tec=128 rec=0 lec=ACK     status change: nobody acknowledged the frame
-# STAT 1 hw_lost=0 ring_drop=0 tx_full=0        loss counters
-```
+## Getting started
 
-## Repository structure
+### 1. Flash the firmware
 
-```
-can-usb-interface/
-├── firmware/
-│   └── CAN-USBReaderV3/   PCB firmware (STM32CubeMX + CMake)
-├── tool/                  Python tool (in progress)
-├── tests/                 automated tests and benchmarks (planned)
-├── docs/                  protocol specification and images
-├── LICENSE
-└── README.md
-```
-
-The PCB design files (Altium Designer) are kept in a separate repository.
-
-## Building and flashing
-
-**Requirements:** [STM32CubeCLT](https://www.st.com/en/development-tools/stm32cubeclt.html)
-(GCC toolchain, CMake, Ninja, STM32CubeProgrammer). VS Code with the STM32Cube extension is optional.
+Requires [STM32CubeCLT](https://www.st.com/en/development-tools/stm32cubeclt.html)
+(compiler, CMake, Ninja, programmer) and an ST-LINK.
 
 ```powershell
 cd firmware/CAN-USBReaderV3
-cmake --preset Debug
-cmake --build --preset Debug
-STM32_Programmer_CLI -c port=SWD mode=UR -w build/Debug/CAN-USBreaderV3.elf -v -rst
+cmake --preset Release
+cmake --build --preset Release
+STM32_Programmer_CLI -c port=SWD mode=UR -w build/Release/CAN-USBreaderV3.elf -v -rst
 ```
 
 > **One-time option-byte setup for a new board.** On the STM32G491, pin PB8 is shared between CAN1 RX
@@ -159,25 +110,47 @@ STM32_Programmer_CLI -c port=SWD mode=UR -w build/Debug/CAN-USBreaderV3.elf -v -
 > STM32_Programmer_CLI -c port=SWD -ob nSWBOOT0=0 nBOOT0=1
 > ```
 
-After flashing, open the board's virtual COM port in any serial terminal (e.g. PuTTY with local echo on).
-The baud-rate setting is ignored over USB. The board answers with a `# INFO` line. Type `1O` (Enter) to open CAN1;
-received frames then appear as text lines. Channels start closed, so the board does not join a bus until asked.
+### 2. Install the PC tool
 
-## Project status
+Requires Python 3.10 or newer. Run from the repository root:
 
-**Implemented and verified on hardware**
-- [x] Clock tree and USB CDC communication
-- [x] Reception on both channels: classic CAN and CAN FD with bit-rate switching
-- [x] Interoperability with a commercial adapter (CANable 2.0 with Cangaroo)
-- [x] Hardware start-of-frame timestamps with 1 µs resolution
-- [x] Per-channel ring buffers with drop counting
-- [x] Communication protocol with commands: channel configuration, frame transmission ([`docs/protocol.md`](docs/protocol.md))
-- [x] Bus error reporting and automatic bus-off recovery (tested with a forced bus fault)
+```powershell
+pip install -e "tool[monitor]"
+```
 
-**In progress / planned**
-- [ ] Python tool: receive, send, automatic device detection
-- [ ] Traffic generator firmware for NUCLEO-G491RE
-- [ ] Benchmarks: maximum loss-free frame rate, two channels under load, latency, overflow behaviour
+### 3. Use it
+
+```powershell
+canlink list                    # find the board
+canlink read                    # print frames from both channels
+canlink read --log out.csv      # also save them to a file
+canlink send 1 123#DEADBEEF     # send a frame on CAN1
+canlink monitor                 # live table, one row per ID
+```
+
+More commands and the Python library: [`tool/README.md`](tool/README.md)
+
+## Testing
+
+The traffic generator sends frames with a sequence number and a known data pattern, so the PC can detect
+every lost or damaged frame. See [`firmware/generator-nucleo/README.md`](firmware/generator-nucleo/README.md).
+
+First bench results, one channel, generator at maximum speed:
+
+| Traffic | Frames sent | Frames lost | Rate |
+|---|---|---|---|
+| Classic CAN, 8 bytes | 10,000 | 0 | 4,160 frames/s |
+| CAN FD, 64 bytes, 500 kbit/s | 3,000 | 0 | 829 frames/s |
+| CAN FD, 64 bytes, 2 Mbit/s data phase* | 100,000 | 0 | 2,898 frames/s |
+
+\* The generator's transceiver is rated for 1 Mbit/s only. This was measured with a short bench cable.
+
+The interface was also checked with a commercial adapter (CANable 2.0 with Cangaroo).
+
+**In progress:** automated hardware tests covering both channels under full load, timestamp accuracy and
+behaviour on overload.
+
+The PC tool has its own tests, which need no hardware: `python -m pytest tool/tests`
 
 ## Disclaimer
 
