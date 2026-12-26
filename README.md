@@ -29,7 +29,7 @@ The repository contains all the software of the system:
 | PC tool `canlink` | `tool` | Python library and command line: read, send, log, live monitor |
 | Traffic generator | `firmware/generator-nucleo` | Runs on a NUCLEO-G491RE: sends numbered frames to test the interface |
 | Protocol | `docs/protocol.md` | Text protocol used by both boards and the PC tool |
-| Hardware tests | `tests` | Automated tests with both boards *(in progress)* |
+| Hardware tests | `tests/hil` | Automated tests with both boards: losses, timestamps, overload, latency |
 
 The PCB design files (Altium Designer) are kept in a separate repository.
 
@@ -38,7 +38,7 @@ The PCB design files (Altium Designer) are kept in a separate repository.
 - **Two channels** working at the same time, each with its own settings
 - **Classic CAN and CAN FD:** 500 kbit/s, with an optional 2 Mbit/s data phase (BRS), up to 64 data bytes
 - **Hardware timestamps** taken at the start of each frame, 1 µs resolution
-- **Loss reporting:** lost frames are detected and reported, never dropped silently
+- **Loss reporting:** every frame the interface has to drop is counted and reported
 - **Bus diagnostics:** error state, error counters, last error type, automatic bus-off recovery
 - **No driver needed:** appears as a virtual COM port and works with any serial terminal
 
@@ -132,25 +132,56 @@ More commands and the Python library: [`tool/README.md`](tool/README.md)
 
 ## Testing
 
-The traffic generator sends frames with a sequence number and a known data pattern, so the PC can detect
-every lost or damaged frame. See [`firmware/generator-nucleo/README.md`](firmware/generator-nucleo/README.md).
+The traffic generator sends numbered frames with a known data pattern to both channels at once, so the PC can
+detect every lost or damaged frame. All frame types and lengths, edge-case IDs and listen-only mode passed.
 
-First bench results, one channel, generator at maximum speed:
+**Full bus load,** 100,000 frames per channel:
 
-| Traffic | Frames sent | Frames lost | Rate |
+| Traffic | Rate per channel | Lost, one channel | Lost, both channels |
 |---|---|---|---|
-| Classic CAN, 8 bytes | 10,000 | 0 | 4,160 frames/s |
-| CAN FD, 64 bytes, 500 kbit/s | 3,000 | 0 | 829 frames/s |
-| CAN FD, 64 bytes, 2 Mbit/s data phase* | 100,000 | 0 | 2,898 frames/s |
+| Classic CAN, 8 bytes | 4,182 frames/s | 0 | 0 |
+| Classic CAN, 8 bytes, extended ID | 3,557 frames/s | 0 | 0 |
+| Classic CAN, 4 bytes | 6,006 frames/s | 0 | 0 |
+| CAN FD, 64 bytes, 500 kbit/s | 830 frames/s | 0 | 0 |
+| CAN FD, 8 bytes, 2 Mbit/s data phase* | 9,033 frames/s | 0 | 0 |
+| CAN FD, 64 bytes, 2 Mbit/s data phase* | 2,898 frames/s | 0 | 2.1 % on CAN2† |
 
-\* The generator's transceiver is rated for 1 Mbit/s only. This was measured with a short bench cable.
+\* The generator's transceiver is rated for 1 Mbit/s only. This was measured with a short bench cable.<br>
+† More data than USB can carry, so this case fails in pytest. The interface counted every lost frame.
+
+**USB limit:** no losses up to 792 kB/s on the test PC, 95 % of the highest possible load (last row of the table).
+
+<p align="center"><img src="docs/images/test_usb_limit.png" alt="Lost frames against the USB data rate" width="640"></p>
+
+**Timestamps:** the same frame gets the same time on both channels, within 1 µs (60,000 frames).
+
+<p align="center"><img src="docs/images/test_timestamps.png" alt="Time difference between the channels and time between two frames" width="640"></p>
+
+**Overload:** at full classic CAN load, the PC can stop reading for about 83 ms before the buffers are full. The
+interface alone covers 37 ms of this, the Windows buffer the rest. After about 1 in 20 pauses of 50 ms or more, one
+USB packet (one frame per channel) was also missing without being counted, probably lost in the Windows driver.
+
+<p align="center"><img src="docs/images/test_overload.png" alt="Lost frames against the time the PC did not read" width="640"></p>
+
+**Latency:** from sending on CAN1 to receiving on CAN2, including USB in both directions, a frame takes 0.58 ms
+(median) and 99 % arrive within 1.23 ms, without other traffic.
+
+<p align="center"><img src="docs/images/test_latency.png" alt="Histogram of the latency" width="640"></p>
+
+**Run the tests:** connect both boards to the PC and wire the [generator](firmware/generator-nucleo/README.md), CAN1
+and CAN2 together as one bus.
+
+```powershell
+pip install -e "tool[test]" matplotlib
+python -m pytest tests/hil           # frame types and full load, about 12 minutes
+python tests/hil/sweep_load.py       # USB limit, about 10 minutes
+python tests/hil/timestamps.py       # these three take about 3 minutes together
+python tests/hil/overload.py
+python tests/hil/latency.py
+python -m pytest tool/tests          # PC tool only, no hardware needed
+```
 
 The interface was also checked with a commercial adapter (CANable 2.0 with Cangaroo).
-
-**In progress:** automated hardware tests covering both channels under full load, timestamp accuracy and
-behaviour on overload.
-
-The PC tool has its own tests, which need no hardware: `python -m pytest tool/tests`
 
 ## Disclaimer
 
