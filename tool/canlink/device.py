@@ -11,8 +11,14 @@ How it works:
   parses each line (protocol.py) and sorts it:
     Ok / Error / Version          -> reply queue  (answers to our commands)
     Frame / BusStatus / Stats /
-    Info / ParseError             -> event queue  (things the board reports by itself)
+    GenStatus / Info / ParseError -> event queue  (things the board reports by itself)
 - Commands run one at a time: write the line, wait for the next reply.
+
+The Nucleo traffic generator speaks the same protocol, so it is a CanDevice too:
+
+    with CanDevice.find_generator() as gen:
+        gen.open_channel(1)
+        result = gen.generate(1, "t", 0x123, dlc=8, count=10_000, rate=1000)
 """
 
 from __future__ import annotations
@@ -26,12 +32,16 @@ import serial
 from serial.tools import list_ports
 
 from . import protocol as p
-from .protocol import BusStatus, Error, Frame, Info, Ok, Stats, Version
+from .protocol import BusStatus, Error, Frame, GenStatus, Info, Ok, Stats, Version
 
 USB_VID = 0x0483            # ST default VID:PID, set in CubeMX
 USB_PID = 0x5740
+GEN_USB_PID = 0x374E        # COM port of the Nucleo's on-board ST-LINK (STLINK-V3E), same VID
+GEN_NAME = "CAN-Generator"  # name in the generator's '# INFO' line
+BAUDRATE = 115200           # needed by the Nucleo (real UART); USB CDC ignores it
 REPLY_TIMEOUT = 0.5         # s, wait for one command reply
 SEND_RETRY_TIMEOUT = 1.0    # s, how long send() keeps retrying on TX_FULL
+GEN_EXTRA_TIME = 2.0        # s, added to the calculated length of a generation
 EVENT_QUEUE_SIZE = 1_000_000
 
 
@@ -119,14 +129,7 @@ class CanDevice:
     def list_devices(timeout: float = 1.0) -> list[DeviceInfo]:
         """All boards: ports with our VID:PID that answer 'I' with '# INFO'.
         Ports another program has open are skipped."""
-        found = []
-        for port in sorted(list_ports.comports(), key=lambda x: x.device):
-            if port.vid != USB_VID or port.pid != USB_PID:
-                continue
-            info = _probe(port.device, timeout)
-            if info is not None:
-                found.append(DeviceInfo(port.device, info.name, info.fw, info.ch, port.serial_number))
-        return found
+        return _search(USB_PID, timeout)
 
     @classmethod
     def find(cls, serial_number: str | None = None, **kwargs) -> CanDevice:
@@ -136,9 +139,18 @@ class CanDevice:
                 return cls(d.port, **kwargs)
         raise DeviceNotFound("no CAN-USB board found (plugged in? port used by another program?)")
 
+    @classmethod
+    def find_generator(cls, serial_number: str | None = None, **kwargs) -> CanDevice:
+        """Open the Nucleo traffic generator. Other Nucleo boards have the same
+        VID:PID, so the name in the '# INFO' answer must match too."""
+        for d in _search(GEN_USB_PID, timeout=1.0):
+            if d.name == GEN_NAME and (serial_number is None or d.serial_number == serial_number):
+                return cls(d.port, **kwargs)
+        raise DeviceNotFound("no traffic generator found (Nucleo plugged in? port used by another program?)")
+
     # ----- connect / disconnect --------------------------------------------
 
-    def __init__(self, port: str | None = None, *, ser=None,
+    def __init__(self, port: str | None = None, *, ser=None, baudrate: int = BAUDRATE,
                  event_queue_size: int = EVENT_QUEUE_SIZE):
         """Open the port, start the reader, close both channels (known state).
         ser: an already open serial-like object instead of a port name (used by tests)."""
@@ -147,7 +159,7 @@ class CanDevice:
                 raise ValueError("give a port name, or use CanDevice.find()")
             ser = serial.Serial()
             ser.port = port
-            ser.baudrate = 115200          # ignored by USB CDC
+            ser.baudrate = baudrate
             ser.timeout = 0.1              # read() returns after 0.1 s without data
             ser.write_timeout = 1.0
             ser.dtr = True                 # board sends '# INFO' when DTR goes high
@@ -168,6 +180,9 @@ class CanDevice:
         self._stats: dict[int, Stats] = {}
         self._bus_count = {ch: 0 for ch in p.CHANNELS}
         self._stats_count = {ch: 0 for ch in p.CHANNELS}
+        self._gen: dict[int, GenStatus] = {}
+        self._gen_count = {ch: 0 for ch in p.CHANNELS}
+        self._gen_count_at_reply = dict(self._gen_count)   # its value when the last reply came
         self._info: Info | None = None
         self._info_count = 0
 
@@ -179,6 +194,11 @@ class CanDevice:
         self._thread.start()
 
         try:
+            # The board may still hold an unfinished line (noise, a program that was killed).
+            # A bare '\r' ends it, so it cannot get glued to our first command. Its error
+            # reply arrives during the short wait and is dropped by the next command().
+            self._write("")
+            time.sleep(0.05)
             for ch in p.CHANNELS:
                 self.close_channel(ch)
             time.sleep(0.05)               # let frames left over from an earlier session arrive...
@@ -214,23 +234,27 @@ class CanDevice:
         """Send one raw command line (without '\\r') and return its reply.
         Raises CommandError on an error reply, DeviceTimeout if none comes."""
         with self._cmd_lock:
-            self._check_alive()
-            while True:                    # drop late replies of an earlier timed-out command
-                try:
-                    self._replies.get_nowait()
-                except queue.Empty:
-                    break
-            self._write(line)
+            return self._command_locked(line, timeout)
+
+    def _command_locked(self, line: str, timeout: float = REPLY_TIMEOUT) -> Ok | Version:
+        """command() for callers that already hold _cmd_lock."""
+        self._check_alive()
+        while True:                        # drop late replies of an earlier timed-out command
             try:
-                reply = self._replies.get(timeout=timeout)
+                self._replies.get_nowait()
             except queue.Empty:
-                self._check_alive()
-                raise DeviceTimeout(f"no reply to {line!r}") from None
-            if reply is None:              # reader stopped while we waited
-                self._check_alive()
-            if isinstance(reply, Error):
-                raise CommandError(line, reply.reason)
-            return reply
+                break
+        self._write(line)
+        try:
+            reply = self._replies.get(timeout=timeout)
+        except queue.Empty:
+            self._check_alive()
+            raise DeviceTimeout(f"no reply to {line!r}") from None
+        if reply is None:                  # reader stopped while we waited
+            self._check_alive()
+        if isinstance(reply, Error):
+            raise CommandError(line, reply.reason)
+        return reply
 
     def open_channel(self, ch: int) -> None:
         self.command(p.cmd_open(ch))
@@ -308,10 +332,61 @@ class CanDevice:
         with self._cond:
             return self._bus[ch], self._stats[ch]
 
+    # ----- traffic generator (Nucleo only, spec section 9) -------------------------
+
+    def generate(self, ch: int, frame_type: str, id: int, dlc: int, count: int, rate: int,
+                 wait: bool = True, timeout: float | None = None) -> GenStatus | None:
+        """Let the Nucleo send `count` numbered frames at `rate` frames/s (0 = maximum).
+        frame_type: t T d D b B. The channel must be open.
+        wait=True:  returns the final GenStatus (state DONE, or STOPPED if someone stopped it).
+                    After `timeout` s (default: calculated from count and rate) the generation
+                    is stopped and DeviceTimeout raised, e.g. when nobody ACKs the frames.
+        wait=False: returns None at once. Needed for count=0 (endless); end it with gen_stop()."""
+        line = p.cmd_gen(ch, frame_type, id, dlc, count, rate)   # ValueError before sending anything
+        if wait and count == 0:
+            raise ValueError("an endless generation (count=0) needs wait=False")
+        with self._cmd_lock:
+            self._command_locked(line)
+            # '# GEN' lines that came BEFORE the OK belong to an earlier generation
+            before = self._gen_count_at_reply[ch]
+        if not wait:
+            return None
+        if timeout is None:
+            timeout = _gen_seconds(dlc, count, rate) + GEN_EXTRA_TIME
+        try:
+            self._wait_for(lambda: self._gen_count[ch] > before
+                           and self._gen[ch].state in ("DONE", "STOPPED"),
+                           timeout, "end of the generation")
+        except DeviceTimeout:
+            bus, _ = self.status(ch)           # before the stop: stopping may restart the channel
+            result = self.gen_stop(ch)
+            raise DeviceTimeout(f"generation on CAN{ch} not finished after {timeout:.1f} s, stopped it: "
+                                f"{result.sent} of {count} frames sent, bus state {bus.state}, "
+                                f"last error {bus.lec}") from None
+        with self._cond:
+            return self._gen[ch]
+
+    def gen_stop(self, ch: int) -> GenStatus:
+        """Stop the generation and return its result (the last result if none was running)."""
+        self.command(p.cmd_gen_stop(ch))
+        return self.gen_status(ch)
+
+    def gen_status(self, ch: int, timeout: float = REPLY_TIMEOUT) -> GenStatus:
+        """Ask for the current '# GEN' line, e.g. to see `sent` of a running generation."""
+        line = p.cmd_status(ch)
+        with self._cmd_lock:
+            self._check_alive()
+            with self._cond:
+                before = self._gen_count[ch]
+            self._write(line)
+            self._wait_for(lambda: self._gen_count[ch] > before, timeout, f"'# GEN' reply to {line!r}")
+        with self._cond:
+            return self._gen[ch]
+
     # ----- events ----------------------------------------------------------------
 
     def recv(self, timeout: float | None = None):
-        """Next event (Frame, BusStatus, Stats, Info, ParseError), or None after timeout.
+        """Next event (Frame, BusStatus, Stats, GenStatus, Info, ParseError), or None after timeout.
         timeout=None waits forever."""
         end = None if timeout is None else time.monotonic() + timeout
         while True:
@@ -355,8 +430,13 @@ class CanDevice:
 
     def _wait_for(self, predicate, timeout: float, what: str) -> None:
         """Wait until predicate() is true (checked whenever a status line arrives)."""
+        end = time.monotonic() + timeout
         with self._cond:
-            ok = self._cond.wait_for(lambda: predicate() or self._reader_done, timeout)
+            while not (ok := predicate()) and not self._reader_done:
+                left = end - time.monotonic()
+                if left <= 0:
+                    break
+                self._cond.wait(min(left, 0.2))   # short waits: on Windows Ctrl+C only works in between
         self._check_alive()
         if not ok:
             raise DeviceTimeout(f"no {what}")
@@ -390,9 +470,10 @@ class CanDevice:
             msg.time_us = self._unwrapper.unwrap(msg.time_us)
             msg.pc_time = now
         elif isinstance(msg, (Ok, Error, Version)):
+            self._gen_count_at_reply = dict(self._gen_count)
             self._replies.put(msg)
             return
-        elif isinstance(msg, (BusStatus, Stats, Info)):
+        elif isinstance(msg, (BusStatus, Stats, GenStatus, Info)):
             with self._cond:
                 if isinstance(msg, BusStatus):
                     self._bus[msg.ch] = msg
@@ -400,6 +481,9 @@ class CanDevice:
                 elif isinstance(msg, Stats):
                     self._stats[msg.ch] = msg
                     self._stats_count[msg.ch] += 1
+                elif isinstance(msg, GenStatus):
+                    self._gen[msg.ch] = msg
+                    self._gen_count[msg.ch] += 1
                 else:
                     self._info = msg
                     self._info_count += 1
@@ -410,12 +494,32 @@ class CanDevice:
             self.events_dropped += 1
 
 
+def _gen_seconds(dlc: int, count: int, rate: int) -> float:
+    """Upper estimate of how long a generation takes at 500 kbit/s (the only bit rate for now).
+    100 bits per frame + 10 per data byte is a bit more than the longest real frame
+    (extended ID, all stuff bits). A slow bus can take longer than count / rate."""
+    bus_time = count * (100 + 10 * p.dlc_to_len(dlc)) / 500_000
+    return max(bus_time, count / rate if rate else 0.0)
+
+
+def _search(pid: int, timeout: float) -> list[DeviceInfo]:
+    """All ports with VID:PID USB_VID:pid that answer 'I' with '# INFO'."""
+    found = []
+    for port in sorted(list_ports.comports(), key=lambda x: x.device):
+        if port.vid != USB_VID or port.pid != pid:
+            continue
+        info = _probe(port.device, timeout)
+        if info is not None:
+            found.append(DeviceInfo(port.device, info.name, info.fw, info.ch, port.serial_number))
+    return found
+
+
 def _probe(port: str, timeout: float) -> Info | None:
     """Open the port, send 'I', return the '# INFO' answer (or None)."""
     try:
-        with serial.Serial(port, timeout=0.05, write_timeout=0.5) as s:
+        with serial.Serial(port, BAUDRATE, timeout=0.05, write_timeout=0.5) as s:
             s.reset_input_buffer()
-            s.write(b"I\r")
+            s.write(b"\rI\r")                   # first '\r' ends an unfinished line, see __init__
             buf = b""
             end = time.monotonic() + timeout
             while time.monotonic() < end:

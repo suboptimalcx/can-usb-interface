@@ -1,13 +1,17 @@
 """Checks for canlink.device without hardware: a FakeBoard stands in for the serial port."""
 
+import contextlib
+import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from canlink import device
 from canlink.device import (
-    CanDevice, CanLinkError, CommandError, ConnectionLost, DeviceTimeout, TimeUnwrapper,
+    CanDevice, CanLinkError, CommandError, ConnectionLost, DeviceNotFound, DeviceTimeout, TimeUnwrapper,
 )
-from canlink.protocol import BusStatus, Frame, Info, Stats
+from canlink.protocol import BusStatus, Frame, GenStatus, Info, Stats
 from fake_board import INFO_LINE, FakeBoard   # tests/fake_board.py
 
 
@@ -35,6 +39,21 @@ def test_connect_throws_away_old_events(board):
     board.feed("1t1231AA00000001\r\n" + INFO_LINE + "\r\n")    # left over / sent on DTR
     with CanDevice(ser=board) as d:
         assert d.drain() == []
+
+
+def test_connect_with_unfinished_line_on_the_board(board):
+    board.write(b"1t12")                           # left over from a killed program
+    board.script["1t12"] = [["\aSYNTAX"]]
+    with CanDevice(ser=board) as d:
+        assert board.written == ["1t12", "1C", "2C"]
+        assert d.version() == "0.1.0"
+
+
+def test_probe_with_unfinished_line_on_the_board(board, monkeypatch):
+    board.write(b"1t12")
+    board.script["1t12"] = [["\aSYNTAX"]]
+    monkeypatch.setattr(device.serial, "Serial", lambda *a, **k: contextlib.nullcontext(board))
+    assert device._probe("COM4", 0.5) == Info("CAN-USB-Interface", "0.1.0", 2)
 
 
 def test_close_closes_channels_and_port(board, dev):
@@ -187,3 +206,117 @@ def test_unwrapper():
     assert u.unwrap(0x70000000) == 0x170000000     # long quiet gap, still forward
     assert u.unwrap(0xE0000000) == 0x1E0000000
     assert u.unwrap(0x10000000) == 0x210000000     # second wrap
+
+
+# --- traffic generator ----------------------------------------------------------
+
+G10 = "1Gt12380000000A000003E8"                    # t, ID 123, 8 bytes, 10 frames, 1000/s
+DONE10 = "# GEN 1 state=DONE sent=10 t_start=100 t_end=9400"
+OLD = "# GEN 1 state=DONE sent=99 t_start=1 t_end=2"
+BUS_NO_ACK = "# BUS 1 state=PASSIVE tec=128 rec=0 lec=ACK"
+STAT = "# STAT 1 hw_lost=0 ring_drop=0 tx_full=0"
+
+
+def generate10(dev, **kwargs):
+    return dev.generate(1, "t", 0x123, dlc=8, count=10, rate=1000, **kwargs)
+
+
+def test_generate_waits_for_done(board, dev):
+    threading.Timer(0.1, board.feed, [DONE10 + "\r\n"]).start()
+    assert generate10(dev) == GenStatus(1, "DONE", 10, 100, 9400)
+    assert board.written == [G10]
+
+
+def test_generate_done_right_after_ok(board, dev):
+    """A very short generation: OK and # GEN arrive together."""
+    board.script[G10] = [["", DONE10]]
+    assert generate10(dev, timeout=0.5).sent == 10
+
+
+def test_generate_ignores_older_result(board, dev):
+    """# GEN of an earlier generation, still on its way when the new one starts."""
+    board.script[G10] = [[OLD, "", DONE10]]
+    assert generate10(dev).sent == 10
+    board.script[G10] = [[OLD, ""]]
+    threading.Timer(0.1, board.feed, [DONE10 + "\r\n"]).start()
+    assert generate10(dev).sent == 10
+
+
+def test_generate_ignores_running_and_other_channel(board, dev):
+    board.script[G10] = [["", "# GEN 1 state=RUNNING sent=3 t_start=100 t_end=0",
+                          "# GEN 2 state=DONE sent=7 t_start=1 t_end=2", DONE10]]
+    assert generate10(dev).sent == 10
+
+
+def test_generate_without_wait(board, dev):
+    assert dev.generate(1, "t", 0x123, 8, count=0, rate=10, wait=False) is None
+    assert board.written == ["1Gt1238000000000000000A"]
+
+
+def test_generate_endless_needs_no_wait(board, dev):
+    with pytest.raises(ValueError):
+        dev.generate(1, "t", 0x123, 8, count=0, rate=10)
+    assert board.written == []
+
+
+def test_generate_busy(board, dev):
+    board.script[G10] = [["\aBUSY"]]
+    with pytest.raises(CommandError) as e:
+        generate10(dev)
+    assert e.value.reason == "BUSY"
+
+
+def test_generate_timeout_stops_the_generator(board, dev):
+    stopped = "# GEN 1 state=STOPPED sent=0 t_start=100 t_end=900"
+    board.script["1E"] = [[BUS_NO_ACK, STAT, "# GEN 1 state=RUNNING sent=0 t_start=100 t_end=0"],
+                          [BUS_NO_ACK, STAT, stopped]]
+    board.script["1G"] = [["", stopped]]
+    with pytest.raises(DeviceTimeout, match="0 of 10 frames sent, bus state PASSIVE, last error ACK"):
+        generate10(dev, timeout=0.05)
+    assert board.written == [G10, "1E", "1G", "1E"]
+
+
+def test_gen_stop_returns_the_result(board, dev):
+    stopped = "# GEN 1 state=STOPPED sent=42 t_start=9000000 t_end=13150000"
+    board.script["1G"] = [["", stopped]]
+    board.script["1E"] = [[BUS_NO_ACK, STAT, stopped]]
+    assert dev.gen_stop(1) == GenStatus(1, "STOPPED", 42, 9_000_000, 13_150_000)
+
+
+def test_gen_lines_are_events(board, dev):
+    board.feed(DONE10 + "\r\n")
+    assert dev.collect(0.1) == [GenStatus(1, "DONE", 10, 100, 9400)]
+
+
+def test_generation_time_estimate():
+    """The default timeout must be longer than the slowest measured rates at 500k."""
+    assert device._gen_seconds(8, 10_000, 1000) == 10
+    assert device._gen_seconds(8, 3514, 0) > 1          # extended, 8 bytes: 3514 frames/s
+    assert device._gen_seconds(15, 829, 0) > 1          # FD 64 bytes: 829 frames/s
+    assert device._gen_seconds(15, 829, 5000) > 1       # the bus cannot keep up with the rate
+
+
+# --- finding the boards -----------------------------------------------------------
+
+@pytest.fixture
+def ports(monkeypatch):
+    """Three COM ports: the generator, another Nucleo, the reader board."""
+    names = {"COM3": "Something-Else", "COM4": "CAN-Generator", "COM5": "CAN-USB-Interface"}
+    pids = {"COM3": 0x374E, "COM4": 0x374E, "COM5": 0x5740}
+    monkeypatch.setattr(device.list_ports, "comports", lambda: [
+        SimpleNamespace(device=d, vid=0x0483, pid=pid, serial_number="SN" + d) for d, pid in pids.items()])
+    monkeypatch.setattr(device, "_probe", lambda port, timeout: Info(names[port], "0.1.0", 2))
+    monkeypatch.setattr(CanDevice, "__init__", lambda self, port, **kwargs: setattr(self, "port", port))
+    return names
+
+
+def test_find_picks_the_right_board(ports):
+    assert CanDevice.find().port == "COM5"
+    assert CanDevice.find_generator().port == "COM4"
+    assert [d.port for d in CanDevice.list_devices()] == ["COM5"]
+
+
+def test_find_generator_not_there(ports):
+    ports["COM4"] = "Something-Else"
+    with pytest.raises(DeviceNotFound):
+        CanDevice.find_generator()

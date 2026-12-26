@@ -3,8 +3,8 @@
 import pytest
 
 from canlink.protocol import (
-    BusStatus, Error, Frame, Info, Ok, ParseError, Stats, Version,
-    cmd_auto_retx, cmd_bitrate, cmd_close, cmd_data_bitrate, cmd_info, cmd_open,
+    BusStatus, Error, Frame, GenStatus, Info, Ok, ParseError, Stats, Version,
+    cmd_auto_retx, cmd_bitrate, cmd_close, cmd_data_bitrate, cmd_gen, cmd_gen_stop, cmd_info, cmd_open,
     cmd_silent, cmd_status, cmd_version, dlc_to_len, frame_to_command, len_to_dlc,
     parse_line,
 )
@@ -235,3 +235,51 @@ def test_commands_check_values():
         cmd_bitrate(1, 9)
     with pytest.raises(ValueError):
         cmd_data_bitrate(1, 10)
+
+
+# --- Generator (protocol.md section 9) --------------------------------------
+
+def test_parse_gen():
+    st = parse_line("# GEN 1 state=DONE sent=100000 t_start=5000000 t_end=105000280")
+    assert st == GenStatus(1, "DONE", 100_000, 5_000_000, 105_000_280)
+    assert st.duration_us == 100_000_280
+
+
+def test_gen_duration():
+    assert GenStatus(1, "STOPPED", 5, 0xFFFFFFF0, 0x10).duration_us == 0x20    # clock wrapped
+    assert GenStatus(1, "RUNNING", 5, 1000, 0).duration_us is None
+    assert GenStatus(1, "IDLE", 0, 0, 0).duration_us is None
+
+
+@pytest.mark.parametrize("line", [
+    "# GEN state=DONE sent=1 t_start=0 t_end=1",       # no channel
+    "# GEN 1 state=DONE sent=1 t_start=0",             # t_end missing
+    "# GEN 1 state=DONE sent=x t_start=0 t_end=1",     # not a number
+])
+def test_parse_bad_gen(line):
+    assert isinstance(parse_line(line), ParseError)
+
+
+def test_cmd_gen():
+    assert cmd_gen(1, "d", 0x123, 15, 100_000, 1000) == "1Gd123F000186A0000003E8"   # spec example
+    assert cmd_gen(1, "t", 0x123, 8, 10, 10) == "1Gt12380000000A0000000A"           # spec example
+    assert cmd_gen(2, "T", 0x123, 4, 0, 0) == "2GT0000012340000000000000000"
+    assert cmd_gen_stop(1) == "1G"
+
+
+@pytest.mark.parametrize("args", [
+    (3, "t", 0x123, 8, 1, 1),             # channel
+    (1, "r", 0x123, 8, 1, 1),             # remote frames cannot carry a sequence number
+    (1, "", 0x123, 8, 1, 1),
+    (1, "tT", 0x123, 8, 1, 1),
+    (1, "t", 0x800, 8, 1, 1),             # standard ID too big
+    (1, "T", 0x20000000, 8, 1, 1),        # extended ID too big
+    (1, "t", 0x123, 3, 1, 1),             # no room for the sequence number
+    (1, "t", 0x123, 9, 1, 1),             # classic: at most 8
+    (1, "d", 0x123, 16, 1, 1),
+    (1, "t", 0x123, 8, -1, 1),
+    (1, "t", 0x123, 8, 1, 2**32),
+])
+def test_cmd_gen_bad_values(args):
+    with pytest.raises(ValueError):
+        cmd_gen(*args)

@@ -130,6 +130,26 @@ class Stats:
 
 
 @dataclass(slots=True)
+class GenStatus:
+    """'# GEN <ch> state=... sent=... t_start=... t_end=...' line (Nucleo generator only).
+    state: IDLE RUNNING DONE STOPPED. Times: µs of the Nucleo's own clock, not
+    comparable with the reader board's timestamps. t_end is 0 while running."""
+    ch: int
+    state: str
+    sent: int
+    t_start: int
+    t_end: int
+
+    @property
+    def duration_us(self) -> int | None:
+        """Length of the finished generation in µs, None if there is none.
+        Right even if the 32-bit clock wrapped once, so for runs up to ~71 min."""
+        if self.state not in ("DONE", "STOPPED"):
+            return None
+        return (self.t_end - self.t_start) & 0xFFFFFFFF
+
+
+@dataclass(slots=True)
 class ParseError:
     """Returned (NOT raised) for a line we could not understand.
     Returned instead of raised so one bad line can never stop the reader thread."""
@@ -137,7 +157,7 @@ class ParseError:
     why: str
 
 
-Message = Frame | Ok | Error | Version | Info | BusStatus | Stats | ParseError
+Message = Frame | Ok | Error | Version | Info | BusStatus | Stats | GenStatus | ParseError
 
 
 # ---------------------------------------------------------------------------
@@ -228,17 +248,17 @@ def _parse_frame(line: str) -> Frame | ParseError:
     )
 
 
-def _parse_status(line: str) -> Info | BusStatus | Stats | ParseError:
-    """'# <TYPE> [<ch>] key=value ...' -> Info / BusStatus / Stats."""
+def _parse_status(line: str) -> Info | BusStatus | Stats | GenStatus | ParseError:
+    """'# <TYPE> [<ch>] key=value ...' -> Info / BusStatus / Stats / GenStatus."""
     parts = line.split(" ")
     if len(parts) < 2 or parts[0] != "#":
         return ParseError(line, "bad status line")
     kind = parts[1]
 
-    # BUS and STAT carry the channel number before the key=value pairs.
+    # BUS, STAT and GEN carry the channel number before the key=value pairs.
     ch = None
     pairs = parts[2:]
-    if kind in ("BUS", "STAT"):
+    if kind in ("BUS", "STAT", "GEN"):
         if not pairs or pairs[0] not in ("1", "2"):
             return ParseError(line, "bad channel")
         ch = int(pairs[0])
@@ -261,6 +281,9 @@ def _parse_status(line: str) -> Info | BusStatus | Stats | ParseError:
         if kind == "STAT":
             return Stats(ch, int(values["hw_lost"]), int(values["ring_drop"]),
                          int(values["tx_full"]))
+        if kind == "GEN":
+            return GenStatus(ch, values["state"], int(values["sent"]),
+                             int(values["t_start"]), int(values["t_end"]))
     except KeyError as e:
         return ParseError(line, f"missing key {e.args[0]}")
     except ValueError:
@@ -362,6 +385,34 @@ def cmd_auto_retx(ch: int, on: bool) -> str:
     """Automatic retransmission on/off. Channel must be closed."""
     _check_ch(ch)
     return f"{ch}A{1 if on else 0}"
+
+
+def cmd_gen(ch: int, frame_type: str, id: int, dlc: int, count: int, rate: int) -> str:
+    """Start the Nucleo generator, e.g. cmd_gen(1, "t", 0x123, 8, 10, 1000)
+    -> '1Gt12380000000A000003E8' (spec section 9).
+    frame_type: t T (classic), d D (FD), b B (FD+BRS), uppercase = extended ID.
+    dlc: DLC code, at least 4 (the first 4 data bytes are the sequence number).
+    count: number of frames, 0 = endless. rate: frames/s, 0 = as fast as possible."""
+    _check_ch(ch)
+    if len(frame_type) != 1 or frame_type not in "tTdDbB":
+        raise ValueError(f"generator frame type must be one of t T d D b B, got {frame_type!r}")
+    ext = frame_type.isupper()
+    if not 0 <= id <= (MAX_EXT_ID if ext else MAX_STD_ID):
+        raise ValueError(f"id 0x{id:X} out of range for {'extended' if ext else 'standard'} id")
+    max_dlc = 8 if frame_type in "tT" else 15
+    if not 4 <= dlc <= max_dlc:
+        raise ValueError(f"generator DLC must be 4..{max_dlc} for type {frame_type!r}, got {dlc}")
+    for name, value in (("count", count), ("rate", rate)):
+        if not 0 <= value <= 0xFFFFFFFF:
+            raise ValueError(f"{name} must be 0..4294967295, got {value}")
+    id_hex = f"{id:08X}" if ext else f"{id:03X}"
+    return f"{ch}G{frame_type}{id_hex}{dlc:X}{count:08X}{rate:08X}"
+
+
+def cmd_gen_stop(ch: int) -> str:
+    """Stop the Nucleo generator (OK also if nothing is running)."""
+    _check_ch(ch)
+    return f"{ch}G"
 
 
 def cmd_version() -> str:

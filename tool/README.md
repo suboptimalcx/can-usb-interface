@@ -37,6 +37,25 @@ with CanDevice.find() as dev:
     print(dev.recv(timeout=1.0))
 ```
 
+### Traffic generator (Nucleo)
+
+The board reads what the Nucleo ([firmware/generator-nucleo](../firmware/generator-nucleo)) sends:
+
+```python
+from canlink import CanDevice, Frame
+
+with CanDevice.find() as dev, CanDevice.find_generator() as gen:
+    dev.open_channel(1)                  # must be open: it ACKs the frames
+    gen.open_channel(1)
+    result = gen.generate(1, "t", 0x123, dlc=8, count=10_000, rate=1000)   # waits until all are sent
+    frames = [e for e in dev.collect(0.2) if isinstance(e, Frame)]
+    print(result.state, result.sent, len(frames))
+```
+
+- Frame types: `t` classic, `d` FD, `b` FD+BRS, uppercase = extended ID. `rate=0` = as fast as possible.
+- Endless: `generate(..., count=0, wait=False)`, then `gen_stop(1)` returns the result.
+- If nobody ACKs, `generate()` stops the generator after a timeout and raises `DeviceTimeout`.
+
 ## Files
 
 | File | What |

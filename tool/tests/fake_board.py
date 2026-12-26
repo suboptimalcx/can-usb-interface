@@ -22,6 +22,7 @@ class FakeBoard:
         self.fail_read = False
         self.closed = False
         self._rx = bytearray()
+        self._partial = ""             # unfinished command line, like on the real board
         self._cond = threading.Condition()
 
     # --- serial.Serial interface used by CanDevice ---
@@ -40,7 +41,8 @@ class FakeBoard:
             return data
 
     def write(self, data):
-        for line in data.decode("ascii").split("\r"):
+        *lines, self._partial = (self._partial + data.decode("ascii")).split("\r")
+        for line in lines:
             if line:
                 self.written.append(line)
                 for answer in self._answer(line):
