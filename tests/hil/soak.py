@@ -34,6 +34,7 @@ RATE = 4182                              # frames/s at full speed, only to calcu
 WRAP_US = 2**32                          # the PCB's clock starts again after this many us
 MAX_PPM = 200                            # allowed difference PCB clock - PC clock (normal: below 100) ...
 MAX_DELAY_US = 50_000                    # ... plus this: frames reach the PC a little later or earlier
+LONG_PAUSE_MS = 50                       # if the PC read nothing for longer than this, print it with the time of day
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +55,8 @@ class Progress:
     def __init__(self, file, step):
         self.file = file
         self.writer = csv.writer(file)
-        self.writer.writerow(["minutes", "can1_per_s", "can2_per_s", "missing", "clock_diff_ms", "restarts"])
+        self.writer.writerow(["minutes", "can1_per_s", "can2_per_s", "missing", "clock_diff_ms", "restarts",
+                              "longest_pause_ms"])
         self.step = step                 # s
         self.first = None                # first frame of the run
         self.last = {}                   # channel -> last frame number
@@ -63,10 +65,20 @@ class Progress:
         self.restarts = 0                # how often the PCB's clock started again from 0
         self.diff_us = 0.0               # PCB time - PC time since the first frame
         self.newest_us = 0
+        self.pause_ms = 0.0              # longest time without new data from the port since the last row ...
+        self.longest_ms = 0.0            # ... and in the whole run
 
     def feed(self, f):
         if self.first is None:
             self.first, self.newest_us, self.row_time = f, f.time_us, f.pc_time
+            self.read_time = f.pc_time   # when the PC last got data
+        if f.pc_time != self.read_time:
+            pause = 1000 * (f.pc_time - self.read_time)
+            self.read_time = f.pc_time
+            self.pause_ms = max(self.pause_ms, pause)
+            self.longest_ms = max(self.longest_ms, pause)
+            if pause > LONG_PAUSE_MS:
+                print(f"         {datetime.now():%H:%M:%S} the PC got no data for {pause:.0f} ms", flush=True)
         number = int.from_bytes(f.data[:4], "big")
         self.missing += number - self.last.get(f.ch, -1) - 1
         self.last[f.ch] = number
@@ -84,10 +96,11 @@ class Progress:
         per_s = [self.count[ch] / seconds for ch in (1, 2)]
         minutes = (f.pc_time - self.first.pc_time) / 60
         self.writer.writerow([f"{minutes:.3f}", *(f"{r:.1f}" for r in per_s), self.missing,
-                              f"{self.diff_us / 1000:.2f}", self.restarts])
+                              f"{self.diff_us / 1000:.2f}", self.restarts, f"{self.pause_ms:.1f}"])
         self.file.flush()
         print(f"{minutes:6.1f} min  CAN1 {per_s[0]:.0f}/s  CAN2 {per_s[1]:.0f}/s  missing {self.missing}  "
-              f"PCB clock - PC clock {self.diff_us / 1000:+.1f} ms", flush=True)
+              f"PCB clock - PC clock {self.diff_us / 1000:+.1f} ms  longest pause {self.pause_ms:.0f} ms", flush=True)
+        self.pause_ms = 0.0
         self.count = {1: 0, 2: 0}
         self.row_time = f.pc_time
 
@@ -107,6 +120,7 @@ def evaluate(results, progress, minutes):
     time_ok = abs(progress.diff_us) <= MAX_DELAY_US + length_us * MAX_PPM / 1e6
     print(f"clock: {progress.restarts} restarts, PCB - PC {progress.diff_us / 1000:+.1f} ms = {ppm:+.1f} ppm  "
           f"{'OK' if time_ok else 'FAIL'}")
+    print(f"longest time without new data: {progress.longest_ms:.0f} ms")
     restart_ok = progress.restarts > 0 or minutes * 60e6 < WRAP_US
     if not restart_ok:
         print("  - the clock should have started again from 0 at least once")

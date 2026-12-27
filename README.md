@@ -168,6 +168,19 @@ USB packet (one frame per channel) was also missing without being counted, proba
 
 <p align="center"><img src="docs/images/test_latency.png" alt="Histogram of the latency" width="640"></p>
 
+**Long run:** two runs of 80 minutes at full classic CAN load on both channels. No frame was damaged, and the time
+stayed correct when the interface's 32-bit clock started again from 0.
+
+| Run | Frames | Lost | Counted by the interface |
+|---|---|---|---|
+| 1 | 40,147,200 | 979 (0.0024 %) | 979 |
+| 2, PC in normal use | 40,147,200 | 12 (0.00003 %) | 10 |
+
+In run 2, which also logged the pauses, every loss happened while the PC did not read for a moment (54 to 83 ms).
+The single gap in run 1 fits a pause of about 200 ms. The graph shows run 2.
+
+<p align="center"><img src="docs/images/test_soak.png" alt="Received frames per second and clock difference over 80 minutes" width="640"></p>
+
 **Run the tests:** connect both boards to the PC and wire the [generator](firmware/generator-nucleo/README.md), CAN1
 and CAN2 together as one bus.
 
@@ -178,6 +191,7 @@ python tests/hil/sweep_load.py       # USB limit, about 10 minutes
 python tests/hil/timestamps.py       # these three take about 3 minutes together
 python tests/hil/overload.py
 python tests/hil/latency.py
+python tests/hil/soak.py             # long run, 80 minutes
 python -m pytest tool/tests          # PC tool only, no hardware needed
 ```
 
