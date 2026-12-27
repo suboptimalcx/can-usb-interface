@@ -14,6 +14,7 @@ Times come from the board's hardware timestamps (time_us, start of frame):
 from __future__ import annotations
 
 import importlib.util
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -24,6 +25,7 @@ RATE_WINDOW_US = 1_000_000   # RATE counts frames in this window
 HIGHLIGHT_US = 1_000_000     # a changed byte stays highlighted this long
 BYTES_PER_LINE = 16          # FD data wraps after this many bytes
 REFRESH_S = 0.1              # redraw 10x per second
+FILE_WIDTH = 160             # characters per line when the output goes to a file (no screen size there)
 
 
 def rich_available() -> bool:
@@ -76,6 +78,10 @@ class MonitorTable:
             self.bus[ev.ch] = ev
         elif isinstance(ev, Stats):
             self.stats[ev.ch] = ev
+
+    def add_all(self, events) -> None:
+        for ev in events:
+            self.add(ev)
 
     def _add_frame(self, f: Frame) -> None:
         t = f.time_us
@@ -243,8 +249,9 @@ def _data_text(r: RowView, compact: bool):
 
 
 def render(table: MonitorTable, pc_now: float, elapsed_s: float, title: str = "",
-           view: View | None = None, height: int | None = None):
-    """The whole screen: the ID table (only the rows that fit in `height` lines) + 2 footer lines."""
+           view: View | None = None, height: int | None = None, show_keys: bool = True):
+    """The whole screen: the ID table (only the rows that fit in `height` lines) + 2 footer lines.
+    show_keys=False leaves out the key help (output to a file)."""
     from rich import box
     from rich.console import Group
     from rich.table import Table
@@ -285,33 +292,40 @@ def render(table: MonitorTable, pc_now: float, elapsed_s: float, title: str = ""
 
     keys = Text(no_wrap=True, overflow="ellipsis", style="dim")
     shown = f"rows {start + 1}-{end} of {len(rows)}" if rows else "no frames yet"
-    keys.append(f"{shown}   ↑↓ PgUp PgDn Home End scroll   c {'full' if view.compact else 'compact'}   q quit")
+    keys.append(shown)
+    if show_keys:
+        keys.append(f"   ↑↓ PgUp PgDn Home End scroll   c {'full' if view.compact else 'compact'}   q quit")
     return Group(t, status, keys)
 
 
-def run(dev, table: MonitorTable, seconds: float | None = None, title: str = "") -> None:
-    """Full-screen table, fed with events and redrawn until q / Ctrl+C (or `seconds`)."""
+def run(dev, table: MonitorTable, seconds: float | None = None, title: str = "", stop=None) -> None:
+    """Full-screen table, fed with events and redrawn until q (or `seconds`, or the
+    threading.Event `stop` is set)."""
     from rich.console import Console
     from rich.live import Live
 
     console = Console()
+    if not console.is_terminal:
+        console = Console(width=FILE_WIDTH)
+        if hasattr(sys.stdout, "reconfigure"):
+            # A file on Windows is not UTF-8: write '?' for a character it cannot store, don't crash.
+            sys.stdout.reconfigure(errors="replace")
     view = View()
     started = time.monotonic()
     end = None if seconds is None else started + seconds
 
     def draw():
         return render(table, time.perf_counter(), time.monotonic() - started, title,
-                      view, console.size.height)
+                      view, console.size.height if console.is_terminal else None,   # file: all rows
+                      show_keys=console.is_terminal)
 
     # In a terminal: own full screen (like top/cansniffer) -> no scrolling, no flicker;
     # the normal terminal comes back on exit. Output to a file/pipe: the last table is printed.
     with Live(draw(), console=console, screen=console.is_terminal, auto_refresh=False) as live:
         next_draw = 0.0
-        while end is None or time.monotonic() < end:
+        while not (stop and stop.is_set()) and (end is None or time.monotonic() < end):
             first = dev.recv(0.05)
-            batch = ([first] if first is not None else []) + dev.drain()
-            for ev in batch:
-                table.add(ev)
+            table.add_all(([first] if first is not None else []) + dev.drain())
             keys = read_keys()
             if not all(view.key(k) for k in keys):
                 break

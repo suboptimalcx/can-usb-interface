@@ -20,6 +20,7 @@ class FakeBoard:
         self.written = []
         self.script = {}
         self.fail_read = False
+        self.fail_write = None         # exception that write() raises
         self.closed = False
         self._rx = bytearray()
         self._partial = ""             # unfinished command line, like on the real board
@@ -41,6 +42,8 @@ class FakeBoard:
             return data
 
     def write(self, data):
+        if self.fail_write:
+            raise self.fail_write
         *lines, self._partial = (self._partial + data.decode("ascii")).split("\r")
         for line in lines:
             if line:

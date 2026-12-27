@@ -93,26 +93,28 @@ class TimeUnwrapper:
     that never jumps back.
 
     Both channels share one reference (both stamps come from the same TIM2 timer).
-    Each new stamp is compared with the newest one as a SIGNED 32-bit difference, so:
-    a wrap (FFFFFFF0 -> 00000010) is +32, and a slightly older stamp from the other
-    channel (CAN1/CAN2 lines take turns) is a small negative step, not a wrap.
-    Only fails if no frame at all arrives for more than ~35 min (half a wrap).
+    The PC clock says roughly what time it should be on the board now: newest stamp +
+    PC time passed since then. The result is the time closest to that whose lower 32 bits
+    are the new stamp. So a wrap (FFFFFFF0 -> 00000010) is +32, a slightly older stamp from
+    the other channel (CAN1/CAN2 lines take turns) is a small step back, and any number of
+    wraps during a quiet time is found. The PC time only has to be right to ~35 min (half a wrap).
     """
 
     def __init__(self) -> None:
-        self._last_raw: int | None = None
-        self._last_full = 0
+        self._last_full: int | None = None     # newest board time ...
+        self._last_pc = 0.0                    # ... and the PC time (s) it arrived
 
-    def unwrap(self, raw: int) -> int:
-        if self._last_raw is None:
-            self._last_raw = self._last_full = raw
+    def unwrap(self, raw: int, pc_time: float = 0.0) -> int:
+        if self._last_full is None:
+            self._last_full, self._last_pc = raw, pc_time
             return raw
-        delta = (raw - self._last_raw) & 0xFFFFFFFF
+        expected = self._last_full + int((pc_time - self._last_pc) * 1e6)
+        delta = (raw - expected) & 0xFFFFFFFF
         if delta >= 0x80000000:
-            delta -= 0x100000000          # negative step
-        full = self._last_full + delta
-        if delta > 0:                     # reference = newest stamp
-            self._last_raw, self._last_full = raw, full
+            delta -= 0x100000000               # closer from below
+        full = expected + delta
+        if full > self._last_full:             # reference = newest stamp
+            self._last_full, self._last_pc = full, pc_time
         return full
 
 
@@ -211,16 +213,20 @@ class CanDevice:
         """Close both channels (errors ignored), stop the reader, close the port."""
         if self._closed:
             return
-        if not self._reader_done:
-            for ch in p.CHANNELS:
-                try:
-                    self.close_channel(ch)
-                except CanLinkError:
-                    pass
-        self._closed = True
-        self._stop.set()
-        self._thread.join(timeout=1.0)
-        self._ser.close()
+        try:
+            if not self._reader_done:
+                for ch in p.CHANNELS:
+                    try:
+                        self.close_channel(ch)
+                    except CanLinkError:
+                        pass
+        finally:                           # whatever happened: never leave the port open
+            self._closed = True
+            self._stop.set()
+            try:
+                self._thread.join(timeout=1.0)
+            finally:
+                self._ser.close()
 
     def __enter__(self) -> CanDevice:
         return self
@@ -420,7 +426,12 @@ class CanDevice:
     # ----- internals ------------------------------------------------------------
 
     def _write(self, line: str) -> None:
-        self._ser.write((line + "\r").encode("ascii"))
+        try:
+            self._ser.write((line + "\r").encode("ascii"))
+        except serial.SerialTimeoutException:   # the board does not take any data (hangs, halted)
+            raise DeviceTimeout(f"could not send {line!r}, the board does not respond") from None
+        except serial.SerialException as e:     # e.g. cable pulled
+            raise ConnectionLost(f"connection to the board lost: {e}") from e
 
     def _check_alive(self) -> None:
         if self._closed:
@@ -467,7 +478,7 @@ class CanDevice:
     def _handle_line(self, text: str, now: float) -> None:
         msg = p.parse_line(text)
         if isinstance(msg, Frame):              # most common first
-            msg.time_us = self._unwrapper.unwrap(msg.time_us)
+            msg.time_us = self._unwrapper.unwrap(msg.time_us, now)
             msg.pc_time = now
         elif isinstance(msg, (Ok, Error, Version)):
             self._gen_count_at_reply = dict(self._gen_count)

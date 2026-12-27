@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+import serial
 
 from canlink import device
 from canlink.device import (
@@ -195,6 +196,26 @@ def test_connection_lost(board, dev):
     dev.close()                                    # must not hang or raise
 
 
+def test_write_errors_are_canlink_errors(board, dev):
+    board.fail_write = serial.SerialTimeoutException("Write timeout")      # board hangs
+    with pytest.raises(DeviceTimeout):
+        dev.version()
+    board.fail_write = serial.SerialException("WriteFile failed")          # cable pulled
+    with pytest.raises(ConnectionLost):
+        dev.version()
+
+
+@pytest.mark.parametrize("error", [serial.SerialTimeoutException("Write timeout"),
+                                   serial.SerialException("WriteFile failed"),
+                                   RuntimeError("anything else")])
+def test_close_always_frees_the_port(board, dev, error):
+    board.fail_write = error
+    with contextlib.suppress(RuntimeError):        # serial errors are ignored, a real bug is not hidden
+        dev.close()
+    assert board.closed
+    assert not dev._thread.is_alive()
+
+
 # --- timestamp unwrapping -----------------------------------------------------
 
 def test_unwrapper():
@@ -206,6 +227,29 @@ def test_unwrapper():
     assert u.unwrap(0x70000000) == 0x170000000     # long quiet gap, still forward
     assert u.unwrap(0xE0000000) == 0x1E0000000
     assert u.unwrap(0x10000000) == 0x210000000     # second wrap
+
+
+MIN = 60 * 1_000_000                               # µs
+
+
+@pytest.mark.parametrize("quiet_min", [1, 34, 36, 40, 71, 72, 100, 143, 600])
+def test_unwrapper_after_a_quiet_time(quiet_min):
+    """The PC time tells how many wraps happened while no frame arrived."""
+    u = TimeUnwrapper()
+    assert u.unwrap(1000, 50.0) == 1000
+    t = 1000 + quiet_min * MIN
+    pc = 50.0 + quiet_min * 60 * 1.0001 + 0.3      # PC clock a bit off, frame delivered late
+    assert u.unwrap(t & 0xFFFFFFFF, pc) == t
+    assert u.unwrap((t - 200) & 0xFFFFFFFF, pc) == t - 200              # other channel, a bit older
+    assert u.unwrap((t + MIN) & 0xFFFFFFFF, pc + 60) == t + MIN
+
+
+def test_quiet_time_in_frames(dev):
+    """Same through CanDevice: 40 quiet minutes between two frames."""
+    dev._handle_line("1t1230000003E8", 100.0)
+    dev._handle_line(f"1t1230{1000 + 40 * MIN:08X}", 100.0 + 40 * 60)
+    a, b = dev.drain()
+    assert b.time_us - a.time_us == 40 * MIN
 
 
 # --- traffic generator ----------------------------------------------------------

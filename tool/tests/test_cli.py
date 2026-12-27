@@ -2,11 +2,12 @@
 
 import argparse
 import csv
+import signal
 
 import pytest
 
 from canlink import cli
-from canlink.device import CanDevice
+from canlink.device import CanDevice, DeviceNotFound
 from canlink.protocol import BusStatus, Frame, Stats
 from fake_board import FakeBoard   # tests/fake_board.py
 
@@ -242,3 +243,78 @@ def test_read_skips_printing_when_console_too_slow(board, capsys, monkeypatch):
     out = capsys.readouterr()
     assert "3 frames not shown" in out.out
     assert "CAN1: 5 frames" in out.err                  # still all counted
+
+
+# --- silent mode is remembered by the board ---------------------------------------------
+
+def test_send_switches_silent_off(board):
+    assert cli.main(["send", "1", "123#"]) == 0
+    w = board.written
+    assert w.index("1M0") < w.index("1O")
+
+
+@pytest.mark.parametrize("command", ["read", "monitor"])
+def test_silent_is_switched_off_at_the_end(board, command):
+    if command == "monitor":
+        pytest.importorskip("rich")
+    assert cli.main([command, "-c", "1", "--silent", "-t", "0.1"]) == 0
+    w = board.written[2:]                               # without the 1C/2C of connecting
+    assert w.index("1M1") < w.index("1O") < w.index("1C") < w.index("1M0")
+
+
+# --- stopping must not lose frames ------------------------------------------------------
+
+def test_read_keeps_frames_that_arrive_while_closing(board, capsys, tmp_path):
+    # The board still sends what is in its ring buffer after it answered the close command.
+    board.script["1C"] = [[""], ["1t1231AA00000010", "", "1t1231BB00000020"]]    # [0] = connecting
+    log = tmp_path / "x.csv"
+    assert cli.main(["read", "-c", "1", "--log", str(log), "-t", "0.1"]) == 0
+    assert "CAN1: 2 frames" in capsys.readouterr().err
+    assert [r[-1] for r in csv.reader(log.open())][1:] == ["AA", "BB"]
+
+
+def test_read_ctrl_c_keeps_waiting_frames(board, capsys, tmp_path, monkeypatch):
+    # Ctrl+C while a batch is being handled, with more frames already waiting behind it.
+    board.script["1O"] = [["", *[f"1t1231{i:02X}{i:08X}" for i in range(50)]]]
+    real, calls = cli.format_frame, []
+
+    def slow_format(f, t0):
+        calls.append(f)
+        if len(calls) == 1:
+            board.feed("".join(f"1t1231{i:02X}{i:08X}\r\n" for i in range(50, 100)))
+            signal.raise_signal(signal.SIGINT)
+        return real(f, t0)
+
+    monkeypatch.setattr(cli, "format_frame", slow_format)
+    log = tmp_path / "x.csv"
+    assert cli.main(["read", "-c", "1", "--log", str(log), "-t", "5"]) == 0
+    assert "CAN1: 100 frames" in capsys.readouterr().err
+    assert [int(r[-1], 16) for r in csv.reader(log.open()) if r[0] != "time_us"] == list(range(100))
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler       # Ctrl+C is back to normal
+
+
+def test_monitor_counts_frames_that_arrive_while_closing(board, capsys):
+    pytest.importorskip("rich")
+    board.script["1C"] = [[""], ["1t1231AA00000010", "", "1t1231BB00000020"]]
+    assert cli.main(["monitor", "-c", "1", "-t", "0.1"]) == 0
+    assert "CAN1: 2 frames" in capsys.readouterr().err
+
+
+# --- an old log must survive a failed start ---------------------------------------------
+
+def test_read_keeps_old_log_without_board(monkeypatch, tmp_path):
+    def no_board(args):
+        raise DeviceNotFound("no CAN-USB board found")
+    monkeypatch.setattr(cli, "open_device", no_board)
+    log = tmp_path / "x.csv"
+    log.write_text("old capture")
+    assert cli.main(["read", "--log", str(log)]) == 1
+    assert log.read_text() == "old capture"
+
+
+def test_read_keeps_old_log_if_channel_does_not_open(board, tmp_path):
+    board.script["1O"] = [["\aHW_FAIL"]]
+    log = tmp_path / "x.csv"
+    log.write_text("old capture")
+    assert cli.main(["read", "-c", "1", "--log", str(log)]) == 1
+    assert log.read_text() == "old capture"

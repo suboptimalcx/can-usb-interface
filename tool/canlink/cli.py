@@ -12,8 +12,11 @@ Run `canlink <command> -h` for the options.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import signal
 import sys
+import threading
 import time
 
 from . import protocol as p
@@ -21,6 +24,7 @@ from .device import CanDevice, CanLinkError
 from .protocol import BusStatus, Frame, Info, ParseError, Stats
 
 SEND_SETTLE = 0.1           # s to wait after the last send, so the frames leave the board before closing
+CLOSE_SETTLE = 0.1          # s to wait after closing: the board still sends the frames in its ring buffer
 MAX_SHOWN_PER_BATCH = 2000  # frames printed per batch; more = console too slow -> the rest is only counted/logged
 
 CSV_HEADER = ["time_us", "pc_time", "ch", "id", "ext", "rtr", "fd", "brs", "esi", "dlc", "data"]
@@ -154,6 +158,37 @@ def apply_settings(dev: CanDevice, args, channels) -> None:
             dev.set_data_bitrate(ch, args.data_bitrate)
 
 
+@contextlib.contextmanager
+def ctrl_c_sets(stop: threading.Event):
+    """Inside this block the first Ctrl+C only sets `stop`, so the loop finishes the frames it
+    is working on (none get lost). A second Ctrl+C interrupts at once, as usual."""
+    def handler(signum, frame):
+        if stop.is_set():
+            raise KeyboardInterrupt
+        stop.set()
+
+    old = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    except KeyboardInterrupt:
+        pass
+    finally:
+        signal.signal(signal.SIGINT, old)
+
+
+def finish_reading(dev: CanDevice, channels, silent: bool, handle) -> None:
+    """End of read/monitor: close the channels, switch silent off again (the board remembers it),
+    then give handle() everything that was still waiting, also if closing failed."""
+    try:
+        for ch in channels:
+            dev.close_channel(ch)
+            if silent:
+                dev.set_silent(ch, False)
+    finally:
+        time.sleep(CLOSE_SETTLE)
+        handle(dev.drain())
+
+
 def cmd_list(args) -> int:
     devices = CanDevice.list_devices()
     if not devices:
@@ -180,6 +215,7 @@ def cmd_send(args) -> int:
     frame = parse_cansend(args.ch, args.frame)       # a typo fails here, before connecting
     with open_device(args) as dev:
         apply_settings(dev, args, [args.ch])
+        dev.set_silent(args.ch, False)               # may still be on from an earlier program
         dev.open_channel(args.ch)
         dev.drain()                                  # old events; from here on only this run's
         next_time = time.perf_counter()
@@ -207,33 +243,31 @@ def cmd_send(args) -> int:
 
 def cmd_read(args) -> int:
     channels = args.channels
-    log_file = open(args.log, "w", newline="") if args.log else None
-    writer = csv.writer(log_file) if log_file else None
-    if writer:
-        writer.writerow(CSV_HEADER)
-    try:
-        with open_device(args) as dev:
-            apply_settings(dev, args, channels)
-            for ch in channels:
-                dev.set_silent(ch, args.silent)
-            start = {ch: dev.status(ch)[1] for ch in channels}   # board totals at the start
-            dev.drain()                                          # (the status lines just asked for)
-            for ch in channels:
-                dev.open_channel(ch)
+    with open_device(args) as dev:
+        apply_settings(dev, args, channels)
+        for ch in channels:
+            dev.set_silent(ch, args.silent)
+        start = {ch: dev.status(ch)[1] for ch in channels}       # board totals at the start
+        dev.drain()                                              # (the status lines just asked for)
+        for ch in channels:
+            dev.open_channel(ch)
+        # Only now, because "w" erases an existing file: a failed start must not cost an old log.
+        # Frames that arrive meanwhile wait in the event queue.
+        with (open(args.log, "w", newline="") if args.log else contextlib.nullcontext()) as log_file:
+            writer = csv.writer(log_file) if log_file else None
+            if writer:
+                writer.writerow(CSV_HEADER)
             names = ", ".join(f"CAN{ch}" for ch in channels)
             print(f"reading {names}{' (silent)' if args.silent else ''} - Ctrl+C to stop", file=sys.stderr)
 
             r = _Reader(dev, args, writer)
-            try:
-                r.run()
-            except KeyboardInterrupt:
-                pass
+            stop = threading.Event()
+            with ctrl_c_sets(stop):
+                r.run(stop)
+            seconds = time.monotonic() - r.started
+            finish_reading(dev, channels, args.silent, r.show)
             end = {ch: dev.status(ch)[1] for ch in channels}
-            _print_summary(time.monotonic() - r.started, r.counts, channels, start, end,
-                           dev.events_dropped, r.not_shown)
-    finally:
-        if log_file:
-            log_file.close()
+            _print_summary(seconds, r.counts, channels, start, end, dev.events_dropped, r.not_shown)
     return 0
 
 
@@ -257,12 +291,13 @@ def cmd_monitor(args) -> int:
             table.add(dev.status(ch)[0])                          # bus state after opening
         names = ", ".join(f"CAN{ch}" for ch in channels)
         started = time.monotonic()
-        try:
-            monitor.run(dev, table, args.time, f"canlink monitor - {names}{' (silent)' if args.silent else ''}")
-        except KeyboardInterrupt:
-            pass
+        stop = threading.Event()
+        with ctrl_c_sets(stop):
+            monitor.run(dev, table, args.time, f"canlink monitor - {names}{' (silent)' if args.silent else ''}", stop)
+        seconds = time.monotonic() - started
+        finish_reading(dev, channels, args.silent, table.add_all)
         end = {ch: dev.status(ch)[1] for ch in channels}
-        _print_summary(time.monotonic() - started, table.counts, channels, start, end, dev.events_dropped)
+        _print_summary(seconds, table.counts, channels, start, end, dev.events_dropped)
     return 0
 
 
@@ -278,11 +313,12 @@ class _Reader:
         self.not_shown = 0
         self.started = time.monotonic()
 
-    def run(self) -> None:
+    def run(self, stop: threading.Event) -> None:
+        """Until `stop` is set (Ctrl+C) or the -t time is over."""
         end = None if self.args.time is None else self.started + self.args.time
         next_summary = self.started + 1.0
         last_counts = dict(self.counts)
-        while end is None or time.monotonic() < end:
+        while not stop.is_set() and (end is None or time.monotonic() < end):
             first = self.dev.recv(0.1)
             batch = ([first] if first is not None else []) + self.dev.drain()
             lines = self._handle(batch)
@@ -290,9 +326,17 @@ class _Reader:
                 lines.append(self._summary_line(last_counts))
                 last_counts = dict(self.counts)
                 next_summary += 1.0
-            if lines:
-                sys.stdout.write("\n".join(lines) + "\n")
-                sys.stdout.flush()
+            self._print(lines)
+
+    def show(self, batch) -> None:
+        """Count, log and print these events (used for the last ones, after run())."""
+        self._print(self._handle(batch))
+
+    @staticmethod
+    def _print(lines: list[str]) -> None:
+        if lines:
+            sys.stdout.write("\n".join(lines) + "\n")
+            sys.stdout.flush()
 
     def _handle(self, batch) -> list[str]:
         lines = []

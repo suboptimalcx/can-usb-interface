@@ -1,5 +1,8 @@
 """Tests for canlink monitor: the table logic (no rich needed) and the whole command."""
 
+import io
+import sys
+
 import pytest
 
 from canlink import cli, monitor
@@ -247,6 +250,21 @@ def test_monitor_command(board, capsys):
     assert "CAN2: 2 frames" in out.err
     w = board.written
     assert w.index("2M0") < w.index("2O")
+
+
+@pytest.mark.parametrize("encoding", ["cp1250", "ascii"])
+def test_monitor_output_to_a_file(board, monkeypatch, capsys, encoding):
+    """Redirected output on Windows is not UTF-8: no arrows, no crash, and the summary still comes."""
+    pytest.importorskip("rich")
+    board.script["1O"] = [["", *[f"1b{i:03X}F" + "AB" * 64 + "00000064" for i in range(0x100, 0x124)]]]
+    file = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+    monkeypatch.setattr(sys, "stdout", file)
+    assert cli.main(["monitor", "-c", "1", "-t", "0.2"]) == 0
+    file.flush()
+    text = file.buffer.getvalue().decode(encoding)
+    assert "100" in text and "123" in text and "rows 1-36 of 36" in text      # not cut to a screen size
+    assert "scroll" not in text                       # key help is useless in a file
+    assert "CAN1: 36 frames" in capsys.readouterr().err
 
 
 def test_monitor_without_rich(board, capsys, monkeypatch):
