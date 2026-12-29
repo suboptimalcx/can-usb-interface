@@ -1,0 +1,3 @@
+date,pcb_fw,gen_fw,build,channels,ch,frame_type,id,dlc,count,rate,sent,received,lost,damaged,doubled,wrong_order,time_errors,hw_lost,ring_drop,parse_errors,events_dropped,gen_rate,pcb_rate,problems
+2026-12-27T16:01:41,0.1.0,0.1.0,Release,1+2,1,t,291,8,20073600,0,20073600,20073111,489,0,0,0,0,0,489,0,0,,4218.572482581591,"489 lost: 13318308-13318796 | ring_drop +489 (frames, ring buffer full)"
+2026-12-27T16:01:41,0.1.0,0.1.0,Release,1+2,2,t,291,8,20073600,0,20073600,20073110,490,0,0,0,0,0,490,0,0,,4218.5722733077855,"490 lost: 13318307-13318796 | ring_drop +490 (frames, ring buffer full)"

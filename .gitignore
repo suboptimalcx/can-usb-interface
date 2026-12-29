@@ -50,8 +50,8 @@ htmlcov/
 *.egg-info/
 dist/
 
-# Output of the hardware tests (the graphs for the README are in docs/images)
-tests/hil/results/
+# Graphs from the hardware tests (the CSV results are kept, the README graphs are in docs/images)
+tests/hil/results/*.png
 
 PERSONALNOTES.md
 RUN.md

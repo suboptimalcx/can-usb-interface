@@ -1,0 +1,3 @@
+date,pcb_fw,gen_fw,build,channels,ch,frame_type,id,dlc,count,rate,sent,received,lost,damaged,doubled,wrong_order,time_errors,hw_lost,ring_drop,parse_errors,events_dropped,gen_rate,pcb_rate,problems
+2026-12-26T21:56:56,0.1.0,0.1.0,Release,1+2,1,t,291,8,60000,1000,60000,60000,0,0,0,0,0,0,0,0,0,1000.0126834942023,999.9642840137228,
+2026-12-26T21:56:56,0.1.0,0.1.0,Release,1+2,2,t,291,8,60000,1000,60000,60000,0,0,0,0,0,0,0,0,0,1000.0126834942023,999.9642673479692,
