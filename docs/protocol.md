@@ -59,7 +59,8 @@ Example: `1t1238DEADBEEF001122330012D687`
 
 - Frames sent **by the PC** (command, section 4) have **no** `time` and **no** `E`.
 - Received frames always have `time`.
-- The PC detects timestamp wrap-around when a value is smaller than the previous one.
+- The PC tool detects timestamp wrap-around by comparing the timestamps with the PC clock, so it also
+  works after a long silence on the bus.
 
 ### Type letters
 Lowercase = standard 11-bit ID, uppercase = extended 29-bit ID.
@@ -243,8 +244,9 @@ PC → board            board → PC                                 meaning
 
 ## 8. Known limitations
 
-- Messages from the board are not acknowledged by the PC (USB itself is reliable; loss can
-  only happen in the board's ring buffer and is counted in `# STAT`).
+- Messages from the board are not acknowledged by the PC. Frames that the board has to drop are counted
+  in `# STAT`. In tests with reading pauses of 50 ms or more, a few USB packets were also lost without
+  being counted, probably in the Windows driver.
 - Only `S6`/`Y2` are guaranteed at first.
 - Frames sent by the board are not reported back (no TX timestamp). The send OK reply only means "queued".
 

@@ -47,7 +47,7 @@ The PCB design files (Altium Designer) are kept in a separate repository.
 | Component | Selection |
 |---|---|
 | Microcontroller | STM32G491CET6: Arm Cortex-M4 at 160 MHz, two FDCAN controllers, native USB |
-| CAN transceivers | 2× TI TCAN3414 (CAN FD, up to 5 Mbit/s), 120 Ω termination on board |
+| CAN transceivers | 2× TI TCAN3414 (CAN FD, up to 8 Mbit/s), 120 Ω termination on board |
 | USB | USB-C connector, Full Speed (12 Mbit/s), bus-powered |
 | Other | One LED per channel, SWD debug connector |
 

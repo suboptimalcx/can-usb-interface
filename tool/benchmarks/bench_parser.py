@@ -26,7 +26,7 @@ from collections import deque
 from canlink import CanDevice, Frame, parse_line
 from canlink.protocol import frame_to_command
 
-# Most lines/s the board can send (both channels at 100 % bus load, 500k / 2M; see CLAUDE.md).
+# Most lines/s the board can send (both channels at 100 % bus load, 500k / 2M).
 BOARD_MAX = {"classic 8 B": 8_800, "FD 64 B BRS": 5_800}
 
 
